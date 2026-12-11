@@ -28,3 +28,7 @@ SPECIAL_UPGRADE_RARE_COUNT = int(os.getenv("SPECIAL_UPGRADE_RARE_COUNT", 1))
 SPECIAL_UPGRADE_USE_SBC_STORAGE = os.getenv("SPECIAL_UPGRADE_USE_SBC_STORAGE", "false").lower() in ("true", "1", "t")
 SPECIAL_CRAFTING_UPGRADE = os.getenv("SPECIAL_CRAFTING_UPGRADE", "false").lower() in ("true", "1", "t")
 SPECIAL_CRAFTING_UPGRADE_USE_SBC_STORAGE = os.getenv("SPECIAL_CRAFTING_UPGRADE_USE_SBC_STORAGE", "false").lower() in ("true", "1", "t")
+
+# OpenAI Config
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o")

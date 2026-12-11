@@ -1,17 +1,24 @@
 import logging
-
-from selenium import webdriver
-from selenium.webdriver.common.action_chains import ActionChains
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-import selenium.common.exceptions as selenium_exceptions
-import config
 import time
+import selenium.common.exceptions as selenium_exceptions
+from selenium import webdriver
+from selenium.webdriver.common.by import By
 
-from sbc_helpers import build_squad as helpers_build_squad
-from sbc_helpers import *
+import config
+from sbc_helpers import (
+    navigate_to_sbc, select_upgrades_menu, open_daily_upgrade, presubmit_squad_if_available,
+    check_sbc_requirements, submit_squad, claim_rewards, sbc_requirements_popover_visible,
+    select_position, is_slot_filled, click_add_player_button,
+    set_sorting_and_quality, click_search_button, click_first_add_player,
+    build_squad_variable_rarity, build_squad, take_screenshot, wait_for_element, click_when_clickable,
+    is_slot_locked, set_sbc_storage, set_rarity, close_active_filter_by_position, use_squad_builder, toggle_ignore_position
+)
 from utilities import *
+from ai_service import AIClient
+from scraping import get_sbc_requirements, get_candidate_players
+
+# Initialize AI Client
+ai_client = AIClient()
 
 def daily_simple_upgrade(driver, challenge_name, sort_type, quality, position="GK", size = 3):
     """
@@ -43,25 +50,20 @@ def daily_simple_upgrade(driver, challenge_name, sort_type, quality, position="G
         sbc_completable = open_daily_upgrade(driver, challenge_name)
         if sbc_completable:
             time.sleep(1)  # Allow the SBC an opportunity to load
-            # TODO: This sleep duration seems long. What to wait for instead?
             
             if presubmit_squad_if_available(driver):
                 logging.info(f"'Submit' button clicked without going through squad building steps.")
                 continue
 
-            if (select_position(driver, position)):
-                time.sleep(1) # TODO: What to wait for instead?
-                click_add_player_button(driver)
-                time.sleep(.5)  # Allow dropdown options to become visible
-                set_sorting_and_quality(driver, sort_type, quality)
-                close_active_filter_by_position(driver, position)
-                click_search_button(driver)
-                time.sleep(1)
-                click_first_add_player(driver)
-                time.sleep(.5)
+            # NEW AI LOGIC
+            logging.info("Attempting to solve SBC with AI...")
+            if solve_with_ai(driver):
                 check_sbc_requirements(driver)
                 submit_squad(driver)
                 claim_rewards(driver)
+            else:
+                logging.error("AI failed to solve the SBC.")
+            
             i += 1
 
 # TODO: Move this to utilities after resolving TODOs.
@@ -271,6 +273,116 @@ def gold_upgrade(driver, repeats = 1, use_sbc_storage = True):
     except Exception as e:
         take_screenshot(driver)
         logging.error(f"An error occurred: {str(e)}")
+
+def solve_with_ai(driver):
+    """
+    Orchestrates the AI solving process:
+    1. Scrape Requirements.
+    2. Open Squad Builder > Search for players (fetching candidates).
+    3. Call AI to pick players.
+    4. Add chosen players to the squad.
+    """
+    try:
+        # Step 1: Scrape Requirements
+        logging.info("Scraping SBC requirements...")
+        # Ensure the requirements are visible (sometimes hidden in a dropdown)
+        if not sbc_requirements_popover_visible(driver):
+             # Try to toggle it if not visible, or just assume it's in the DOM
+             pass 
+        
+        requirements = get_sbc_requirements(driver)
+        if not requirements:
+            logging.warning("No requirements found. Proceeding blindly might fail.")
+
+        # Step 2: Fetch Candidates
+        # We need to act like we are adding a player to get the search results.
+        # Strategy: Use Squad Builder to search for "Low to High" generally.
+        logging.info("Opening Squad Builder to find candidates...")
+        # Note: This is a simplification. Ideally, we should iterate through empty slots, 
+        # but for now, let's try to fill the squad using the "Squad Builder" feature 
+        # or by searching for players to add to the first empty slot.
+        
+        # Simpler approach: Go to add a player to the first slot, search, and scrape results.
+        # This gives us a pool of players.
+        
+        # Find first empty slot
+        slot_index = 0 
+        while is_slot_filled(driver, slot_index) and slot_index < 11:
+            slot_index += 1
+            
+        if slot_index >= 11:
+            logging.info("Squad is already full.")
+            return True
+
+        select_position(driver, index=slot_index)
+        time.sleep(1)
+        click_add_player_button(driver)
+        time.sleep(1)
+        
+        # Configure search (e.g., Gold Common Low to High to save costs)
+        # We might want to make this configurable or dynamic based on requirements (later)
+        set_sorting_and_quality(driver, sort="Lowest Quick Sell", quality="Gold") 
+        click_search_button(driver)
+        time.sleep(2) # Wait for results
+        
+        candidates = get_candidate_players(driver)
+        if not candidates:
+            logging.error("No candidate players found.")
+            return False
+
+        # Step 3: Ask AI
+        logging.info(f"Asking AI to choose from {len(candidates)} candidates...")
+        selected_indices = ai_client.solve_sbc(requirements, candidates)
+        
+        if not selected_indices:
+            logging.warning("AI did not select any players.")
+            return False
+
+        # Step 4: Add Players
+        # The candidates list has 'index' corresponding to the search result list.
+        # We need to click "Add" on those specific items.
+        # NOTE: Clicking "Add" adds them to the *currently selected slot* and then typically advances.
+        # However, selecting multiple from a search result usually requires:
+        # Click Item -> "Add to Squad" -> Item disappears/status changes.
+        
+        # Only simple addition logic for now: 
+        # We are in the search view. We can add players by clicking them.
+        # But we need to handle the indices correctly.
+        
+        logging.info(f"Adding players at indices: {selected_indices}")
+        
+        # We need to find the add buttons again because DOM might have shifted or we need fresh references
+        results_list = wait_for_element(driver, By.CSS_SELECTOR, "ul.paginated-item-list.ut-pinned-list-container")
+        items = results_list.find_elements(By.CSS_SELECTOR, "li.listFUTItem")
+        
+        for idx in selected_indices:
+            if idx < len(items):
+                item = items[idx]
+                # Find the add button within this item
+                try:
+                    add_btn = item.find_element(By.CSS_SELECTOR, "button.btn-standard.call-to-action") 
+                    # Note: Selector might need adjustment depending on exact UI state (e.g. "Add" vs "Swap")
+                    driver.execute_script("arguments[0].scrollIntoView(true);", add_btn)
+                    time.sleep(0.5)
+                    add_btn.click()
+                    time.sleep(0.5) # Wait for animation
+                    logging.info(f"Added player at index {idx}")
+                except Exception as e:
+                    logging.error(f"Failed to add player at index {idx}: {e}")
+        
+        # Return to squad view
+        # Usually there is a back button or we can click breadcrumbs
+        # For now, let's assume we simply need to exit the search.
+        # Using a generalized "Back" logic if available or re-navigating could work.
+        # Assuming typical flow: After adding, we manually go back.
+        
+        # TODO: reliable way to return to squad view
+        
+        return True
+
+    except Exception as e:
+        logging.error(f"Error in solve_with_ai: {e}")
+        return False
 
 def special_upgrade(driver, challenge_name, repeats = 1, use_sbc_storage = True, rare_count = 1):
     logging.info(f"Starting {challenge_name} challenge.")

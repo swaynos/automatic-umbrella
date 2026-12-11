@@ -1,42 +1,30 @@
 # automatic-umbrella
 Web automation for EA FC25.
 
-# automatic-umbrella
-Web automation for EA FC25.
-
 ## Setup
 
-To set up the project, you will need to have [pyenv](https://github.com/pyenv/pyenv) and [Poetry](https://python-poetry.org/) installed.
+Requires Python `3.15.2` (managed via [pyenv](https://github.com/pyenv/pyenv) and pinned in `.python-version`).
 
-### Installing Python with Pyenv
+### Create virtual environment and install dependencies
 
-1. First, install pyenv if you haven't already. Follow the installation instructions from the [pyenv repository](https://github.com/pyenv/pyenv#installation).
-
-2. Once you have pyenv installed, you can install the required version of Python (according to `pyproject.toml`):
-   ```bash
-   pyenv install 3.10.16
-   ```
-
-3. Set the local Python version for the project: 
-    ```bash
-    pyenv local 3.10.16
-    ```
-
-### Installing Poetry
-You can install Poetry by following the official installation instructions here.<br>
-After installing Poetry, navigate to your project directory and install the dependencies defined in pyproject.toml: 
 ```bash
-poetry install
+pyenv install 3.15.2
+pyenv local 3.15.2
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+```
+
+### Run
+
+```bash
+source .venv/bin/activate
+python src/main.py
 ```
 
 ### Setting Up Visual Studio Code
-1. Open your project folder in Visual Studio Code.
-
-2. Ensure that the correct Python interpreter is selected:
-
-    - Press ```Ctrl+Shift+P``` (or ```Cmd+Shift+P``` on macOS) to open the command palette.
-    Type ```Python: Select Interpreter``` and select the Python version managed by pyenv (3.10.16) and local to the project from the list.
-3. Once the interpreter is set, you should be able to run and debug the project without issues.
+1. Open the project folder in Visual Studio Code.
+2. Press `Cmd+Shift+P` (or `Ctrl+Shift+P`), run `Python: Select Interpreter`, and select `.venv/bin/python`.
 
 ## .env
 This file will be used to store sensitive information such as email and password, as well as user configuration settings. Create this file, and here are the minimum expected variables:
