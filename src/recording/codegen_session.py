@@ -28,13 +28,6 @@ def find_playwright_cli() -> Path | None:
     candidates = [
         Path(configured).expanduser() if configured else None,
         Path(path_from_path).expanduser() if path_from_path else None,
-        Path.home()
-        / ".config"
-        / "opencode"
-        / "prometheus-browser"
-        / "node_modules"
-        / ".bin"
-        / "playwright",
     ]
     return next((path for path in candidates if path and path.is_file()), None)
 

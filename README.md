@@ -223,10 +223,21 @@ are not printed or logged. Lookup is bounded; if it fails or the code screen
 is not recognized, complete verification manually. CAPTCHA and the choice to
 send a code are always manual. EA may change its email or login form, so this
 optional path is intentionally conservative.
-The app currently requests forced authentication (`prompt=login`), even with
-valid cookies. When restoring cookies, the adapter uses EA's existing OAuth
-request with `prompt=none` to check SSO, preserving the original client and
-approved callback. It never treats a redirect alone as a successful login.
+The app can request fresh authentication (`prompt=login`) even with saved
+cookies. Normal startup honors that request using this project's Selenium
+EA login adapter, configured credentials, and optional email verification.
+It does not depend on `prometheus-browser` or replace interactive sign-in
+with a silent OAuth probe. Only the explicit cookie-only verification mode
+uses EA's existing OAuth request with `prompt=none`, preserving the original
+client and approved callback.
+
+If a challenge or unfamiliar login page needs you, Record Flow leaves its
+dedicated Chrome window open with capture and microphone off. Complete the
+manual step, then run `.venv/bin/python src/record_flow.py record` again to
+hand control back and verify access. The recorder does not poll the browser
+during manual sign-in or replay failed submissions. It requires visible app
+navigation with no visible sign-in/verification controls before saving a
+session or allowing capture; a redirect alone is not success.
 
 These variables can be used to toggle the flow control of the application:
 ```

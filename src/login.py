@@ -79,6 +79,11 @@ def is_logged_in(driver):
     return (
         f"{url.scheme}://{url.netloc}" == config.APP_ORIGIN
         and _visible(driver, LOGGED_IN_SELECTOR) is not None
+        # EA can leave app navigation mounted beneath a fresh login challenge.
+        # Navigation alone is not proof that the session is usable.
+        and _visible(driver, EMAIL_SELECTOR) is None
+        and _visible(driver, PASSWORD_SELECTOR) is None
+        and _visible(driver, MANUAL_SELECTOR) is None
     )
 
 
@@ -359,7 +364,15 @@ def _finish_login(driver, manual_login_handler, since=None):
 def login(driver, *, allow_credentials=True, manual_login_handler=None):
     """Restore a saved session, or perform one credential-based sign-in attempt."""
     validate_config()
-    manual_login_handler = manual_login_handler or _manual_login
+    explicit_manual_handler = manual_login_handler is not None
+    human_handler = manual_login_handler or _manual_login
+    handed_off = False
+
+    def manual_login_handler():
+        nonlocal handed_off
+        handed_off = True
+        human_handler()
+
     attempt_started = int(time.time())
     driver.get(config.APP_URL)
     path = Path(config.COOKIES_FILE)
@@ -388,8 +401,11 @@ def login(driver, *, allow_credentials=True, manual_login_handler=None):
         WebDriverWait(driver, config.LONGER_WAIT_DURATION).until(
             lambda browser: is_logged_in(browser) or _auth_controls(browser)
         )
-        if restored and not is_logged_in(driver):
-            _resume_saved_sso(driver, allow_credentials)
+        if restored and not is_logged_in(driver) and not allow_credentials:
+            # Only the explicit cookie-only diagnostic probes silent SSO.
+            # Normal startup honors EA's interactive request and uses this
+            # project's existing credential/verification implementation.
+            _resume_saved_sso(driver, allow_credentials=False)
         # EA may require clicking "Log In" to resume SSO even with valid cookies.
         if is_logged_in(driver):
             save_cookies(driver)
@@ -422,7 +438,17 @@ def login(driver, *, allow_credentials=True, manual_login_handler=None):
         _submit(driver)
         _finish_login(driver, manual_login_handler, attempt_started)
         return "credentials"
-    except TimeoutException as error:
+    except (TimeoutException, LoginError) as error:
+        if explicit_manual_handler and allow_credentials and not handed_off:
+            # Preserve the current page after a failed/unknown transition.
+            # Never replay a request or retry credential/code submission.
+            manual_login_handler()
+            if not is_logged_in(driver):
+                raise LoginError("Manual sign-in was not verified. No session was saved.") from error
+            save_cookies(driver)
+            return "manual"
+        if isinstance(error, LoginError):
+            raise
         raise LoginError("The expected EA login controls did not appear.") from error
 
 

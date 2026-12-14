@@ -30,6 +30,10 @@ class CookieTests(unittest.TestCase):
         self.driver = Mock()
         self.driver.current_url = config.APP_URL
         self.driver.find_elements.return_value = [Mock()]
+        self.driver.find_elements.side_effect = (
+            lambda by, selector: self.driver.find_elements.return_value
+            if selector == login.LOGGED_IN_SELECTOR else []
+        )
         self.driver.execute_cdp_cmd.return_value = {"cookies": [cookie()]}
 
     def write(self, state):
@@ -63,6 +67,15 @@ class CookieTests(unittest.TestCase):
     def test_hidden_navigation_is_not_authenticated(self):
         self.driver.find_elements.return_value[0].is_displayed.return_value = False
         self.assertFalse(login.is_logged_in(self.driver))
+
+    def test_app_navigation_beneath_login_challenge_is_not_authenticated(self):
+        for challenge in (login.EMAIL_SELECTOR, login.PASSWORD_SELECTOR, login.MANUAL_SELECTOR):
+            with self.subTest(challenge=challenge):
+                self.driver.find_elements.side_effect = (
+                    lambda by, selector: [Mock()]
+                    if selector in (login.LOGGED_IN_SELECTOR, challenge) else []
+                )
+                self.assertFalse(login.is_logged_in(self.driver))
 
     def test_repository_cookie_storage_is_rejected(self):
         with self.assertRaises(login.LoginError):
@@ -145,6 +158,44 @@ class CookieTests(unittest.TestCase):
 
 
 class LoginTests(unittest.TestCase):
+    def test_unknown_interactive_page_hands_off_without_silent_sso_or_submission(self):
+        driver = Mock()
+        driver.window_handles = ["app"]
+        driver.find_elements.return_value = [Mock()]
+        human = Mock()
+        with patch("login.load_cookies", return_value=1), patch(
+            "login.WebDriverWait"
+        ), patch("login.is_logged_in", side_effect=[False, False, False, True]), patch(
+            "login._resume_saved_sso"
+        ) as sso, patch("login.save_cookies") as save, patch(
+            "login._fill"
+        ) as fill, patch("login._submit") as submit, patch(
+            "login._visible",
+            side_effect=lambda browser, selector: Mock() if selector == login.LAUNCH_SELECTOR else None,
+        ):
+            self.assertEqual(login.login(driver, manual_login_handler=human), "manual")
+        human.assert_called_once_with()
+        sso.assert_not_called()
+        driver.get.assert_called_once_with(config.APP_URL)
+        fill.assert_not_called()
+        submit.assert_not_called()
+        save.assert_called_once_with(driver)
+
+    def test_failed_manual_handoff_does_not_save_session(self):
+        driver = Mock()
+        driver.window_handles = ["app"]
+        driver.find_elements.return_value = [Mock()]
+        with patch("login.load_cookies", return_value=1), patch(
+            "login.WebDriverWait"
+        ), patch("login.is_logged_in", return_value=False), patch(
+            "login._visible",
+            side_effect=lambda browser, selector: Mock() if selector == login.LAUNCH_SELECTOR else None,
+        ), patch("login.save_cookies") as save, patch("login._submit") as submit:
+            with self.assertRaisesRegex(login.LoginError, "Manual sign-in was not verified"):
+                login.login(driver, manual_login_handler=Mock())
+        save.assert_not_called()
+        submit.assert_not_called()
+
     def test_verify_mode_never_enters_credentials(self):
         driver = Mock()
         driver.window_handles = ["app"]
@@ -284,6 +335,24 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(login.login(self.driver), "credentials")
         self.assertEqual(self.actions, ["launch", "submit", "submit"])
         self.save.assert_called_once_with(self.driver)
+
+    def test_saved_cookies_with_fresh_login_use_existing_credential_flow(self):
+        with patch("login.load_cookies", return_value=1), patch(
+            "login._resume_saved_sso"
+        ) as silent:
+            self.assertEqual(login.login(self.driver), "credentials")
+        self.assertEqual(self.actions, ["launch", "submit", "submit"])
+        silent.assert_not_called()
+        self.save.assert_called_once_with(self.driver)
+
+    def test_failed_manual_verification_is_not_handed_off_twice(self):
+        self.manual = True
+        human = Mock()
+        with self.assertRaises(login.LoginError):
+            login.login(self.driver, manual_login_handler=human)
+        human.assert_called_once_with()
+        self.assertEqual(self.actions, ["launch", "submit", "submit"])
+        self.save.assert_not_called()
 
     def test_single_page_sign_in(self):
         self.same_page = True

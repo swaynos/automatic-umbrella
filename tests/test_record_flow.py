@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from selenium.webdriver.support.ui import Select
 from selenium.webdriver.chrome.options import Options
@@ -79,6 +79,53 @@ class PrivacyTests(unittest.TestCase):
 
 
 class RecorderServiceTests(unittest.TestCase):
+    def test_ready_status_does_not_substitute_for_live_ea_access(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as temporary:
+            driver = Mock()
+            service = RecorderService(
+                driver, Path(temporary) / "recordings", Path(temporary) / "status.json"
+            )
+            service.set_startup("ready")
+            driver.window_handles = []
+            with self.assertRaisesRegex(record_flow.RecorderServiceError, "window is closed"):
+                service.handle({"command": "check-session"})
+            driver.window_handles = ["ea"]
+            with patch("record_flow.login.is_logged_in", return_value=False):
+                with self.assertRaisesRegex(record_flow.RecorderServiceError, "not verified"):
+                    service.handle({"command": "check-session"})
+            with patch("record_flow.login.is_logged_in", return_value=True):
+                self.assertEqual(service.handle({"command": "check-session"})["service"], "ready")
+            with patch(
+                "record_flow.login.is_logged_in",
+                side_effect=record_flow.WebDriverException("private driver details"),
+            ):
+                with self.assertRaisesRegex(record_flow.RecorderServiceError, "unavailable"):
+                    service.handle({"command": "check-session"})
+
+    def test_manual_sign_in_requires_explicit_verified_handback(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as temporary:
+            service = RecorderService(
+                Mock(), Path(temporary) / "recordings", Path(temporary) / "status.json"
+            )
+            service.set_startup("authentication-required")
+            with patch("record_flow.login.is_logged_in", return_value=False) as check:
+                service.handle({"command": "status"})
+                check.assert_not_called()
+                with self.assertRaises(record_flow.RecorderServiceError):
+                    service.handle({"command": "prepare", "flow": "Must not capture"})
+                check.assert_not_called()
+                with self.assertRaisesRegex(record_flow.RecorderServiceError, "not verified"):
+                    service.handle({"command": "confirm-login"})
+                self.assertFalse(service._login_confirmed.is_set())
+                check.return_value = True
+                service.handle({"command": "confirm-login"})
+                self.assertTrue(service._login_confirmed.is_set())
+            self.assertFalse((Path(temporary) / "recordings").exists())
+
     def test_flow_commands_create_private_separate_output_without_login(self):
         import tempfile
 
@@ -168,7 +215,7 @@ class RecorderLauncherTests(unittest.TestCase):
         with patch("sys.argv", ["record_flow.py", "record"]), redirect_stdout(output):
             result = record_flow.main()
         self.assertEqual(result, 0)
-        request.assert_called_once_with("clear-flow")
+        self.assertEqual(request.call_args_list, [call("check-session"), call("clear-flow")])
         ensure_native.assert_called_once_with()
         payload = json.loads(output.getvalue())
         self.assertEqual(payload["state"], "ready")
@@ -189,7 +236,10 @@ class RecorderLauncherTests(unittest.TestCase):
         ), redirect_stdout(output):
             result = record_flow.main()
         self.assertEqual(result, 0)
-        request.assert_called_once_with("set-flow", flow="Named flow")
+        self.assertEqual(
+            request.call_args_list,
+            [call("check-session"), call("set-flow", flow="Named flow")],
+        )
         ensure_native.assert_called_once_with()
         payload = json.loads(output.getvalue())
         self.assertEqual(payload["flowName"], "Named flow")

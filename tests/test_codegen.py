@@ -8,11 +8,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from recording.codegen import parse_codegen_python
-from recording.codegen_session import CodegenSessionError, capture_codegen_flow
+from recording.codegen_session import CodegenSessionError, capture_codegen_flow, find_playwright_cli
 from recording.validation import ValidationError, verify_codegen_flow
 
 
@@ -29,6 +29,13 @@ async def main(page):
 
 
 class CodegenNormalizationTests(unittest.TestCase):
+    def test_cli_discovery_does_not_use_another_projects_browser_installation(self):
+        with patch.dict("os.environ", {}, clear=True), patch(
+            "recording.codegen_session.shutil.which", return_value=None
+        ), patch("pathlib.Path.is_file", return_value=True) as exists:
+            self.assertIsNone(find_playwright_cli())
+        exists.assert_not_called()
+
     def test_preserves_ordered_actions_and_safe_playwright_locators(self):
         flow = parse_codegen_python(_SOURCE, "Quarterly handoff")
 

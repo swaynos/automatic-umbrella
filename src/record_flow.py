@@ -17,7 +17,7 @@ import threading
 import time
 from typing import Any
 
-from selenium.webdriver.support.ui import WebDriverWait
+from selenium.common.exceptions import WebDriverException
 
 import config
 import login
@@ -74,6 +74,7 @@ class RecorderService:
         self._watchdog_stop = threading.Event()
         self._microphone_active = False
         self._microphone_level = 0.0
+        self._login_confirmed = threading.Event()
 
     def public_status(self) -> dict:
         with self._lock:
@@ -108,6 +109,36 @@ class RecorderService:
         with self._lock:
             if command == "status":
                 return self.public_status()
+            if command == "check-session":
+                if self._startup_state != "ready":
+                    raise RecorderServiceError("Complete EA sign-in before starting capture.")
+                try:
+                    if not self.driver.window_handles:
+                        raise RecorderServiceError(
+                            "The dedicated EA Chrome window is closed. Restart the browser session."
+                        )
+                    authenticated = login.is_logged_in(self.driver)
+                except WebDriverException as error:
+                    raise RecorderServiceError(
+                        "The dedicated EA Chrome session is unavailable. Restart the browser session."
+                    ) from error
+                if not authenticated:
+                    raise RecorderServiceError(
+                        "EA access is not verified. Complete sign-in in the dedicated Chrome window, "
+                        "then run the record command again. Capture is off."
+                    )
+                return self.public_status()
+            if command == "confirm-login":
+                if self._startup_state != "authentication-required":
+                    raise RecorderServiceError("Manual sign-in is not pending.")
+                if not login.is_logged_in(self.driver):
+                    raise RecorderServiceError(
+                        "EA sign-in is not verified yet. Complete it in the open Chrome window."
+                    )
+                self._login_confirmed.set()
+                return self.public_status()
+            if command == "prepare" and self._startup_state != "ready":
+                raise RecorderServiceError("Complete EA sign-in before starting capture.")
             if command == "heartbeat":
                 self._last_controller_heartbeat = time.monotonic()
                 if isinstance(request.get("microphoneActive"), bool):
@@ -191,6 +222,7 @@ class RecorderService:
                 self._microphone_active = False
                 self._microphone_level = 0.0
                 self._shutdown.set()
+                self._login_confirmed.set()
                 if self._server is not None:
                     threading.Thread(target=self._server.shutdown, daemon=True).start()
                 return {"state": "closing"}
@@ -316,11 +348,41 @@ def _read_status() -> dict | None:
 def _ensure_service() -> None:
     STATE_DIRECTORY.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(STATE_DIRECTORY, 0o700)
+    handed_back = False
     try:
-        _request("status")
-        return
+        state = _request("status")
     except (OSError, RecorderServiceError):
-        pass
+        state = None
+    if state is not None:
+        if state.get("service") == "authentication-required":
+            # A new record invocation is the human's explicit handback.
+            _request("confirm-login")
+            handed_back = True
+        else:
+            return
+    else:
+        _start_service()
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        try:
+            state = _request("status")
+        except (OSError, RecorderServiceError):
+            state = _read_status()
+        if state and state.get("service") == "ready":
+            return
+        if state and state.get("service") == "authentication-required" and not handed_back:
+            raise RecorderServiceError(
+                "Sign-in needs you. Complete the visible browser verification, then run "
+                "the record command again. Chrome will remain open; capture is off."
+            )
+        if state and state.get("service") == "error":
+            raise RecorderServiceError(state.get("error", "Recorder startup failed."))
+        time.sleep(0.25)
+    raise RecorderServiceError("Recorder startup timed out.")
+
+
+def _start_service() -> None:
+    write_json(STATUS_PATH, {"service": "starting"})
     with LOG_PATH.open("a", encoding="utf-8") as log:
         os.chmod(LOG_PATH, 0o600)
         subprocess.Popen(
@@ -336,28 +398,6 @@ def _ensure_service() -> None:
             start_new_session=True,
             close_fds=True,
         )
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        try:
-            _request("status")
-            return
-        except (OSError, RecorderServiceError):
-            state = _read_status()
-            if state and state.get("service") == "authentication-required":
-                raise RecorderServiceError(
-                    "Sign-in needs you. Complete the visible browser verification, then run "
-                    "the record command again."
-                )
-            if state and state.get("service") == "error":
-                raise RecorderServiceError(state.get("error", "Recorder startup failed."))
-            time.sleep(0.25)
-    state = _read_status()
-    if state and state.get("service") == "authentication-required":
-        raise RecorderServiceError(
-            "Sign-in needs you. Complete the visible browser verification, then run the "
-            "record command again."
-        )
-    raise RecorderServiceError("Recorder startup timed out. Check the private recorder log.")
 
 
 def _ensure_native_app() -> None:
@@ -408,14 +448,30 @@ def _ensure_native_app() -> None:
 
 
 def _manual_login(driver, service: RecorderService) -> None:
+    # Serve only control/status requests while the human owns Chrome. No browser
+    # polling, navigation, credentials, or capture occurs during this handoff.
+    service._login_confirmed.clear()
+    if SOCKET_PATH.exists() and SOCKET_PATH.is_socket():
+        SOCKET_PATH.unlink()
+    server = _ControlServer(str(SOCKET_PATH), service)
+    os.chmod(SOCKET_PATH, 0o600)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
     service.set_startup("authentication-required")
-    # The human operates the visible Chrome sign-in page. Capture is not started.
     try:
-        WebDriverWait(driver, config.LONGER_WAIT_DURATION * 20).until(login.is_logged_in)
-    except Exception as error:
-        raise RecorderServiceError(
-            "Manual EA verification was not completed. No recording was started."
-        ) from error
+        if not service._login_confirmed.wait(timeout=1800):
+            raise RecorderServiceError(
+                "Manual EA verification was not completed. No recording was started."
+            )
+        if service._shutdown.is_set():
+            raise RecorderServiceError("Browser session closed. No recording was started.")
+        service.set_startup("authenticating")
+    finally:
+        server.shutdown()
+        worker.join(timeout=5)
+        server.server_close()
+        if SOCKET_PATH.is_socket():
+            SOCKET_PATH.unlink()
 
 
 def _serve() -> int:
@@ -530,6 +586,7 @@ def main() -> int:
     try:
         if args.command == "record":
             _ensure_service()
+            _request("check-session")
             result = _request(
                 "set-flow" if args.flow else "clear-flow",
                 **({"flow": args.flow} if args.flow else {}),
