@@ -1065,8 +1065,11 @@ private final class RecorderApp: NSObject, NSApplicationDelegate {
         button.image = saving
             ? symbolImage("hourglass", description: "Saving recording")
             : stopTemplateImage ?? symbolImage("stop.circle", description: "Stop and save recording")
-        // labelColor resolves to black or white in the menu bar's active appearance.
-        button.contentTintColor = saving ? .secondaryLabelColor : .labelColor
+        let appearance = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+        let stopTint: NSColor = appearance == .darkAqua ? .white : .black
+        // Explicitly follow the app's current system appearance: white in dark,
+        // black in light. The timer refreshes this when the mode changes.
+        button.contentTintColor = saving ? .secondaryLabelColor : stopTint
         button.toolTip = saving
             ? "Saving Record Flow…"
             : "Stop and save this Record Flow recording"
