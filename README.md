@@ -41,25 +41,31 @@ To test an existing session without ever entering credentials:
 
 ### Record a narrated browser flow
 
-Use the project skill by asking to **record** a named flow. The skill opens or
-reuses a dedicated, visible Chrome session, verifies EA login, then shows a
-native macOS **Record Flow** panel. It never runs SBCs or opens packs.
-
-You operate the browser and narrate. Click **Start** when ready. Use **Pause**
-before sensitive work, **Resume** when ready, and **Stop** to save. The menu
-bar shows a red recording state only while the microphone is capturing. The
-panel also shows the microphone input level. macOS may show its own microphone
-privacy indicator.
-
-Manual start is available with:
+Use the project skill to start or reuse the dedicated, visible Chrome session
+and show one native macOS **Record Flow** app. It never runs SBCs or opens
+packs. Start the service and app with:
 
 ```bash
+.venv/bin/python src/record_flow.py record
+# Optional explicit name:
 .venv/bin/python src/record_flow.py record --flow "Daily Bronze Upgrade"
 ```
 
-The first run builds the native panel. If EA needs manual verification, complete
-it in the visible browser and run the command again. The microphone permission
-request appears only after you click **Start**.
+This command does not start capture. If EA needs manual verification, complete
+it in the visible browser and run the command again. Then right-click the
+Record Flow Dock icon and choose **New Recording**. Without `--flow`, a
+timestamped name is generated; an explicit `--flow` name is used on the next
+Dock start. The microphone permission request appears only after **New
+Recording** is chosen.
+
+During a recording, one monochrome circular stop icon appears in the menu bar.
+The cleaned black template uses macOS's adaptive label color, so it appears dark
+on light menu bars and light on dark ones. Click it once to stop and save; the
+icon is removed afterward. Use **Pause** and **Resume** in the Dock context
+menu. That menu reports **Saved**, **Saved — video only**, or **Partial**, and
+offers **Show recording in Finder**. There is no idle menu-bar item or
+persistent control panel. Keep the app in the Dock with **Options → Keep in
+Dock** if desired.
 
 The recorder saves separate named flows under the ignored `recordings/`
 directory. Each flow includes `browser.mp4`, `commentary.wav`,
@@ -76,9 +82,73 @@ Capture is limited to the dedicated Chrome **page viewport**. It does not
 record the desktop, browser toolbar, or system audio. Structured logs omit
 typed input values, URL query strings, and fragments. The video can show visible
 page content, so pause before entering sensitive information. The first
-release reports embedded frames that it cannot inspect. Keep the recorder
-open between flows to reuse the authenticated browser; select **Close session**
-when finished.
+release reports embedded frames that it cannot inspect. The authenticated
+browser service stays open between flows; choose **Close Browser Session** in
+the Dock menu (or run `record_flow.py close`) only when finished.
+
+### Build and verify the native macOS app
+
+The app uses the supplied **Glossy Ruby Record Glass** Dock artwork from
+`native/RecordFlow/Resources/Glossy Ruby Record Glass Icon.png`. The menu-bar
+stop control uses a cleaned transparent master derived from the supplied black
+stop artwork, with monochrome template resources in
+`native/RecordFlow/Resources/RecordFlowStopTemplate*.png`; the 18 px and 36 px
+images provide standard and Retina representations. The build script packages
+these resources and creates the native multi-resolution `RecordFlow.icns`:
+
+```bash
+./scripts/build-record-flow.sh
+```
+
+Run the dedicated UI test on macOS to exercise the actual Dock and menu-bar
+controls against an isolated local Selenium fixture:
+
+```bash
+.venv/bin/python -B tests/macos/test_record_flow_ui.py
+```
+
+The UI test requires user-authorized Accessibility, input-event, and screen
+capture access, plus microphone access for the app. It checks template alpha,
+Retina dimensions, and native light/dark rendering, then exercises the actual
+Dock and menu-bar controls against a local fixture. It never uses EA or account
+credentials, limits the disposable capture with an independent 90-second
+watchdog, validates complete and interrupted output, and leaves screenshots and
+recordings under the ignored `.build/record-flow-ui-*` evidence directory.
+The test exercises denial handling with an explicit test-only override; it does
+not change the app's TCC grant. Any real macOS privacy prompt remains under the
+user's control.
+
+### Experimental Playwright Codegen flow prototype
+
+The Codegen prototype is separate from the narrated Selenium recorder. It uses
+the installed Playwright Codegen CLI, requires an explicit initial-origin
+allowlist, and accepts only loopback origins. Do not use it with EA, credentials,
+or private data while the prototype is under evaluation. For a disposable local page:
+
+```bash
+.venv/bin/python src/record_flow.py codegen \
+  --flow "Local fixture" \
+  --url "http://127.0.0.1:18765/" \
+  --allow-origin "http://127.0.0.1:18765"
+```
+
+Operate the visible Playwright Codegen browser yourself, then close it to
+sanitize and save the generated actions. Raw generated source is temporary,
+owner-only, and removed after parsing. The separate Codegen profile is stored
+under the private state directory; it does not import the Selenium login.
+Validate a saved prototype with:
+
+```bash
+.venv/bin/python src/record_flow.py verify-codegen "recordings/CODEGEN DIRECTORY"
+```
+
+This prototype records ordered generated actions and supported locators only.
+It does not provide timestamps, page snapshots, observed action outcomes, or
+synchronized microphone controls. A clean result is not proof that an action
+succeeded. Keep using the existing `record` flow for narrated capture. The
+local blind-recall check used browser-tool interaction, not a Codegen session;
+see [`docs/codegen-prototype.md`](docs/codegen-prototype.md) for the current
+gate status and known limits.
 
 Use `.venv/bin/python` (or activate `.venv`); the system Python may not have the
 required dependencies.

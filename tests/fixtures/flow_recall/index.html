@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local Flow Recall Fixture</title>
+  <style>
+    body { font: 18px system-ui, sans-serif; margin: 2rem auto; max-width: 48rem; padding: 0 1rem; }
+    article, dialog { border: 1px solid #777; border-radius: .5rem; padding: 1rem; }
+    label { display: block; margin: 1rem 0; }
+    button, select, input { font: inherit; padding: .35rem; }
+    #saved { min-height: 1.5rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Team request board</h1>
+    <article aria-labelledby="request-title">
+      <h2 id="request-title">Quarterly handoff</h2>
+      <p>Status: <span id="request-status">Open</span></p>
+      <p>Owner: Operations</p>
+      <button id="review-request" type="button">Review request</button>
+    </article>
+    <p id="saved" role="status" aria-live="polite"></p>
+  </main>
+
+  <dialog aria-labelledby="review-title">
+    <h2 id="review-title">Review quarterly handoff</h2>
+    <label for="status">Status</label>
+    <select id="status">
+      <option>Open</option>
+      <option>In progress</option>
+      <option>Done</option>
+    </select>
+    <label>
+      <input id="notify-owner" type="checkbox">
+      Notify owner
+    </label>
+    <label for="update-note">Update note</label>
+    <input id="update-note" type="text" autocomplete="off">
+    <button id="save-update" type="button">Save update</button>
+    <button id="cancel-review" type="button">Cancel</button>
+  </dialog>
+
+  <script>
+    const dialog = document.querySelector("dialog");
+    document.querySelector("#review-request").addEventListener("click", () => dialog.showModal());
+    document.querySelector("#cancel-review").addEventListener("click", () => dialog.close());
+    document.querySelector("#save-update").addEventListener("click", () => {
+      const status = document.querySelector("#status").value;
+      document.querySelector("#request-status").textContent = status;
+      document.querySelector("#saved").textContent = "Update saved";
+      dialog.close();
+    });
+  </script>
+</body>
+</html>

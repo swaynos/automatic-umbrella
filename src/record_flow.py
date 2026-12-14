@@ -23,8 +23,13 @@ import config
 import login
 from recording.artifacts import write_json
 from recording.browser import BrowserCaptureError, BrowserRecorder
+from recording.codegen_session import CodegenSessionError, capture_codegen_flow
 from recording.privacy import safe_flow_name
-from recording.validation import ValidationError, verify_recording
+from recording.validation import (
+    ValidationError,
+    verify_codegen_flow,
+    verify_recording,
+)
 
 
 STATE_DIRECTORY = config.STATE_DIRECTORY / "record-flow"
@@ -113,11 +118,23 @@ class RecorderService:
                 if not self._microphone_active:
                     self._microphone_level = 0.0
                 return self.public_status()
+            if command == "controller-lost":
+                self._microphone_active = False
+                self._microphone_level = 0.0
+                self.recorder.controller_lost()
+                self._write_status()
+                return self.public_status()
             if command == "set-flow":
-                if self.recorder.status()["state"] not in {"ready", "complete"}:
+                if self.recorder.status()["state"] not in {"ready", "complete", "recovered"}:
                     raise RecorderServiceError("Stop the active flow before choosing another name.")
                 display, _slug = safe_flow_name(request.get("flow", ""))
                 self._queued_flow = display
+                self._write_status()
+                return self.public_status()
+            if command == "clear-flow":
+                if self.recorder.status()["state"] not in {"ready", "complete", "recovered"}:
+                    raise RecorderServiceError("Stop the active flow before choosing another name.")
+                self._queued_flow = None
                 self._write_status()
                 return self.public_status()
             if command == "prepare":
@@ -187,24 +204,6 @@ class RecorderService:
 
     def _write_status(self) -> None:
         write_json(self.status_path, self.public_status())
-
-    def start_native_ui(self) -> None:
-        if not NATIVE_APP.is_dir():
-            build = PROJECT_ROOT / "scripts" / "build-record-flow.sh"
-            subprocess.run([str(build)], cwd=PROJECT_ROOT, check=True, timeout=120)
-        process = subprocess.run(
-            [
-                "open", "-n", str(NATIVE_APP),
-                "--args", "--socket", str(SOCKET_PATH),
-            ],
-            cwd=PROJECT_ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10,
-        )
-        if process.returncode:
-            raise RecorderServiceError("macOS could not open the recording control panel.")
 
     def serve(self) -> None:
         STATE_DIRECTORY.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -361,6 +360,53 @@ def _ensure_service() -> None:
     raise RecorderServiceError("Recorder startup timed out. Check the private recorder log.")
 
 
+def _ensure_native_app() -> None:
+    executable = NATIVE_APP / "Contents" / "MacOS" / "RecordFlow"
+    info_path = NATIVE_APP / "Contents" / "Info.plist"
+    needs_build = not executable.is_file() or not info_path.is_file()
+    if not needs_build:
+        try:
+            import plistlib
+
+            bundle_info = plistlib.loads(info_path.read_bytes())
+            sources = (
+                PROJECT_ROOT / "native" / "RecordFlow" / "main.swift",
+                PROJECT_ROOT / "scripts" / "build-record-flow.sh",
+                PROJECT_ROOT / "native" / "RecordFlow" / "Resources" / "Glossy Ruby Record Glass Icon.png",
+                PROJECT_ROOT / "native" / "RecordFlow" / "Resources" / "RecordFlowStopTemplateMaster.png",
+                PROJECT_ROOT / "native" / "RecordFlow" / "Resources" / "RecordFlowStopTemplate.png",
+                PROJECT_ROOT / "native" / "RecordFlow" / "Resources" / "RecordFlowStopTemplate@2x.png",
+            )
+            bundled_resources = NATIVE_APP / "Contents" / "Resources"
+            required_resources = (
+                "RecordFlow.icns",
+                "RecordFlowArtwork.png",
+                "RecordFlowStopTemplateMaster.png",
+                "RecordFlowStopTemplate.png",
+                "RecordFlowStopTemplate@2x.png",
+            )
+            needs_build = (
+                bundle_info.get("RecordFlowSocketPath") != str(SOCKET_PATH)
+                or any(not (bundled_resources / name).is_file() for name in required_resources)
+                or any(source.stat().st_mtime > executable.stat().st_mtime for source in sources)
+            )
+        except (OSError, ValueError):
+            needs_build = True
+    if needs_build:
+        build = PROJECT_ROOT / "scripts" / "build-record-flow.sh"
+        subprocess.run([str(build)], cwd=PROJECT_ROOT, check=True, timeout=120)
+    process = subprocess.run(
+        ["open", "-a", str(NATIVE_APP), "--args", "--socket", str(SOCKET_PATH)],
+        cwd=PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    if process.returncode:
+        raise RecorderServiceError("macOS could not open Record Flow.")
+
+
 def _manual_login(driver, service: RecorderService) -> None:
     service.set_startup("authentication-required")
     # The human operates the visible Chrome sign-in page. Capture is not started.
@@ -393,8 +439,6 @@ def _serve() -> int:
                 driver,
                 manual_login_handler=lambda: _manual_login(driver, service),
             )
-            service.set_startup("launching-controls")
-            service.start_native_ui()
             service.set_startup("ready")
             service.serve()
             return 0
@@ -422,16 +466,49 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
     record = subparsers.add_parser("record", help="Open or reuse the dedicated browser session.")
-    record.add_argument("--flow", required=True, help="Name of the flow to record.")
+    record.add_argument(
+        "--flow",
+        help="Optional recording name to queue; Dock recordings are otherwise named automatically.",
+    )
+    codegen = subparsers.add_parser(
+        "codegen",
+        help="Capture a local, sanitized Codegen flow prototype.",
+    )
+    codegen.add_argument("--flow", required=True, help="Name of the flow to record.")
+    codegen.add_argument("--url", required=True, help="Initial page URL.")
+    codegen.add_argument(
+        "--allow-origin",
+        action="append",
+        required=True,
+        help="Explicitly approve an origin such as http://127.0.0.1:18765.",
+    )
     for command in ("status", "pause", "resume", "stop", "close"):
         subparsers.add_parser(command)
     verify = subparsers.add_parser("verify", help="Validate a saved recording directory.")
     verify.add_argument("directory", type=Path)
+    verify_codegen = subparsers.add_parser(
+        "verify-codegen",
+        help="Validate a saved sanitized Codegen flow directory.",
+    )
+    verify_codegen.add_argument("directory", type=Path)
     subparsers.add_parser("doctor", help="Check local recorder prerequisites.")
+    subparsers.add_parser("_desktop-info", help=argparse.SUPPRESS)
     subparsers.add_parser("_serve", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.command == "_serve":
         return _serve()
+    if args.command == "_desktop-info":
+        print(json.dumps(
+            {
+                "projectRoot": str(PROJECT_ROOT),
+                "stateDirectory": str(STATE_DIRECTORY),
+                "socketPath": str(SOCKET_PATH),
+                "statusPath": str(STATUS_PATH),
+                "logPath": str(LOG_PATH),
+            },
+            indent=2,
+        ))
+        return 0
     if args.command == "doctor":
         return _doctor()
     if args.command == "verify":
@@ -442,16 +519,46 @@ def main() -> int:
             return 1
         print(json.dumps(report, indent=2))
         return 0
+    if args.command == "verify-codegen":
+        try:
+            report = verify_codegen_flow(args.directory)
+        except (ValidationError, OSError, ValueError) as error:
+            print(f"Codegen flow validation failed: {error}", file=sys.stderr)
+            return 1
+        print(json.dumps(report, indent=2))
+        return 0
     try:
         if args.command == "record":
             _ensure_service()
-            result = _request("set-flow", flow=args.flow)
-            print(json.dumps(result, indent=2))
+            result = _request(
+                "set-flow" if args.flow else "clear-flow",
+                **({"flow": args.flow} if args.flow else {}),
+            )
+            _ensure_native_app()
+            print(json.dumps(
+                {
+                    "state": "ready",
+                    "flowName": result.get("queuedFlow") or "automatic",
+                    "recordingStarted": False,
+                    "nextAction": "Right-click Record Flow in the Dock and choose New Recording.",
+                },
+                indent=2,
+            ))
             return 0
+        if args.command == "codegen":
+            result = capture_codegen_flow(
+                args.flow,
+                args.url,
+                output_root=RECORDING_ROOT,
+                state_root=config.STATE_DIRECTORY / "record-flow-codegen",
+                approved_origins=tuple(args.allow_origin),
+            )
+            print(json.dumps(result, indent=2))
+            return 0 if result["status"] == "captured" else 1
         result = _request(args.command)
         print(json.dumps(result, indent=2))
         return 0
-    except (OSError, RecorderServiceError) as error:
+    except (OSError, RecorderServiceError, CodegenSessionError, ValueError) as error:
         print(f"Record Flow: {error}", file=sys.stderr)
         return 1
 

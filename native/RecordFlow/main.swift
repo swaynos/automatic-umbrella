@@ -1,6 +1,5 @@
 import AVFoundation
 import AppKit
-import AudioToolbox
 import Darwin
 import Foundation
 
@@ -33,41 +32,8 @@ private struct AudioSegmentReport: Encodable {
     let frames: Int64
 }
 
-private final class AudioMeterView: NSView {
-    var level: CGFloat = 0 {
-        didSet { needsDisplay = true }
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        let track = bounds.insetBy(dx: 0, dy: 3)
-        let radius = track.height / 2
-        NSColor.quaternaryLabelColor.setFill()
-        NSBezierPath(
-            roundedRect: track,
-            xRadius: radius,
-            yRadius: radius
-        ).fill()
-
-        let normalized = min(1, max(0, level))
-        guard normalized > 0 else { return }
-        let fillWidth = min(track.width, max(4, track.width * normalized))
-        let fill = NSRect(
-            x: track.minX,
-            y: track.minY,
-            width: fillWidth,
-            height: track.height
-        )
-        NSColor.systemGreen.setFill()
-        NSBezierPath(
-            roundedRect: fill,
-            xRadius: min(radius, fillWidth / 2),
-            yRadius: radius
-        ).fill()
-    }
-}
-
 private final class MicrophoneRecorder {
+    private let simulatePermissionDenialForTesting: Bool
     private let condition = NSCondition()
     private var engine: AVAudioEngine?
     private var outputFile: AVAudioFile?
@@ -77,9 +43,15 @@ private final class MicrophoneRecorder {
     private var channelCount: UInt32 = 0
     private var currentPath: URL?
     private var recordingEnabled = false
+    private var recordingStartHostTime: UInt64?
+    private var discardNextBufferWithoutHostTime = false
     private var lastLevel: Float = 0
     private var callbackError = false
     private var lastBufferUptime: TimeInterval?
+
+    init(simulatePermissionDenialForTesting: Bool = false) {
+        self.simulatePermissionDenialForTesting = simulatePermissionDenialForTesting
+    }
 
     var level: Float {
         condition.lock()
@@ -103,16 +75,19 @@ private final class MicrophoneRecorder {
         return callbackError
     }
 
-    func authorize() throws {
+    func authorize() async throws {
+        // This explicit test-only switch exercises denial handling without changing TCC.
+        if simulatePermissionDenialForTesting {
+            throw RecorderError.microphoneDenied
+        }
         let authorization = AVCaptureDevice.authorizationStatus(for: .audio)
         if authorization == .notDetermined {
-            let semaphore = DispatchSemaphore(value: 0)
-            var granted = false
-            AVCaptureDevice.requestAccess(for: .audio) { result in
-                granted = result
-                semaphore.signal()
+            let granted = await withCheckedContinuation { continuation in
+                AVCaptureDevice.requestAccess(for: .audio) { result in
+                    continuation.resume(returning: result)
+                }
             }
-            guard semaphore.wait(timeout: .now() + 120) == .success, granted else {
+            guard granted else {
                 throw RecorderError.microphoneDenied
             }
         } else if authorization != .authorized {
@@ -120,8 +95,12 @@ private final class MicrophoneRecorder {
         }
     }
 
-    func start(path: URL) throws {
-        try authorize()
+    func start(path: URL) async throws {
+        try await authorize()
+        try startAuthorized(path: path)
+    }
+
+    private func startAuthorized(path: URL) throws {
         let audioEngine = AVAudioEngine()
         let input = audioEngine.inputNode
         let format = input.outputFormat(forBus: 0)
@@ -139,6 +118,8 @@ private final class MicrophoneRecorder {
         channelCount = format.channelCount
         lastLevel = 0
         recordingEnabled = false
+        recordingStartHostTime = nil
+        discardNextBufferWithoutHostTime = false
         lastBufferUptime = nil
         callbackError = false
         currentPath = path
@@ -194,6 +175,8 @@ private final class MicrophoneRecorder {
               !callbackError else {
             throw RecorderError.noInput
         }
+        recordingStartHostTime = mach_absolute_time()
+        discardNextBufferWithoutHostTime = true
         recordingEnabled = true
     }
 
@@ -212,6 +195,8 @@ private final class MicrophoneRecorder {
         let rate = sampleRate
         let channels = channelCount
         recordingEnabled = false
+        recordingStartHostTime = nil
+        discardNextBufferWithoutHostTime = false
         outputFile = nil
         engine = nil
         currentPath = nil
@@ -249,6 +234,8 @@ private final class MicrophoneRecorder {
         engine = nil
         currentPath = nil
         recordingEnabled = false
+        recordingStartHostTime = nil
+        discardNextBufferWithoutHostTime = false
         lastLevel = 0
         lastBufferUptime = nil
         condition.unlock()
@@ -271,19 +258,31 @@ private final class MicrophoneRecorder {
             lastLevel = Self.meterValue(fromRMS: Self.rms(buffer))
             lastBufferUptime = ProcessInfo.processInfo.systemUptime
             if recordingEnabled {
-                try file.write(from: buffer)
-                if firstSampleNs == nil {
-                    if time.isHostTimeValid {
-                        firstSampleNs = Int64(
-                            AVAudioTime.seconds(forHostTime: time.hostTime) * 1_000_000_000
-                        )
-                    } else {
-                        firstSampleNs = Int64(
-                            ProcessInfo.processInfo.systemUptime * 1_000_000_000
-                        )
-                    }
+                let bufferIsAfterStart: Bool
+                if time.isHostTimeValid, let recordingStartHostTime {
+                    discardNextBufferWithoutHostTime = false
+                    bufferIsAfterStart = time.hostTime >= recordingStartHostTime
+                } else if discardNextBufferWithoutHostTime {
+                    discardNextBufferWithoutHostTime = false
+                    bufferIsAfterStart = false
+                } else {
+                    bufferIsAfterStart = true
                 }
-                totalFrames += Int64(buffer.frameLength)
+                if bufferIsAfterStart {
+                    try file.write(from: buffer)
+                    if firstSampleNs == nil {
+                        if time.isHostTimeValid {
+                            firstSampleNs = Int64(
+                                AVAudioTime.seconds(forHostTime: time.hostTime) * 1_000_000_000
+                            )
+                        } else {
+                            firstSampleNs = Int64(
+                                ProcessInfo.processInfo.systemUptime * 1_000_000_000
+                            )
+                        }
+                    }
+                    totalFrames += Int64(buffer.frameLength)
+                }
             }
             condition.broadcast()
         } catch {
@@ -443,170 +442,222 @@ private final class LocalRecorderClient: @unchecked Sendable {
 
 @MainActor
 private final class RecorderApp: NSObject, NSApplicationDelegate {
-    private let microphone = MicrophoneRecorder()
+    private let microphone = MicrophoneRecorder(
+        simulatePermissionDenialForTesting: CommandLine.arguments.contains(
+            "--test-simulate-microphone-denial"
+        )
+    )
     private var client: LocalRecorderClient!
+    private var controllerLockDescriptor: Int32 = -1
     private var outputDirectory: URL?
     private var activeAudio: [AudioSegmentReport] = []
     private var state = "READY"
+    private var serviceState = "unknown"
+    private var queuedFlow: String?
+    private var currentFlow: String?
+    private var lastResult: String?
+    private var lastResultPath: URL?
     private var lastError: String?
-    private var activeElapsed: TimeInterval = 0
-    private var statusItem: NSStatusItem!
-    private var panel: NSPanel!
-    private var stateLabel: NSTextField!
-    private var flowField: NSTextField!
-    private var outputLabel: NSTextField!
-    private var levelIndicator: AudioMeterView!
-    private var levelReadout: NSTextField!
-    private var startButton: NSButton!
-    private var pauseButton: NSButton!
-    private var resumeButton: NSButton!
-    private var stopButton: NSButton!
-    private var closeButton: NSButton!
+    private var statusItem: NSStatusItem?
+    private lazy var stopTemplateImage = Self.loadStopTemplateImage()
     private var timer: Timer?
     private var requestInFlight = false
     private var statusPollInFlight = false
+    private var initialStatusChecked = false
+    private var recoveryStarted = false
+    private var stopRequested = false
     private var lastServiceResponse = Date()
     private var recordingStartedUptime = ProcessInfo.processInfo.systemUptime
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
         let arguments = CommandLine.arguments
-        guard let index = arguments.firstIndex(of: "--socket"), arguments.indices.contains(index + 1) else {
+        let argumentSocket: String? = {
+            guard let index = arguments.firstIndex(of: "--socket"),
+                  arguments.indices.contains(index + 1) else { return nil }
+            return arguments[index + 1]
+        }()
+        guard let socketPath = argumentSocket ??
+                Bundle.main.infoDictionary?["RecordFlowSocketPath"] as? String,
+              acquireControllerLock(socketPath: socketPath) else {
             NSApp.terminate(nil)
             return
         }
-        client = LocalRecorderClient(socketPath: arguments[index + 1])
-        NSApp.setActivationPolicy(.accessory)
-        buildStatusItem()
-        buildPanel()
-        updateView()
-        panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+        client = LocalRecorderClient(socketPath: socketPath)
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
+        NSApp.dockTile.badgeLabel = nil
+        refreshDockTile()
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        false
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let summary = NSMenuItem(title: dockSummary, action: nil, keyEquivalent: "")
+        summary.isEnabled = false
+        menu.addItem(summary)
+        if let lastResult {
+            let result = NSMenuItem(title: "Last recording: \(lastResult)", action: nil, keyEquivalent: "")
+            result.isEnabled = false
+            menu.addItem(result)
+        }
+        if lastResultPath != nil {
+            let showFolder = NSMenuItem(
+                title: "Show recording in Finder",
+                action: #selector(openLastRecording),
+                keyEquivalent: ""
+            )
+            showFolder.image = symbolImage("folder")
+            showFolder.target = self
+            showFolder.isEnabled = true
+            menu.addItem(showFolder)
+        }
+        if let lastError {
+            let error = NSMenuItem(title: lastError, action: nil, keyEquivalent: "")
+            error.image = symbolImage("exclamationmark.triangle")
+            error.isEnabled = false
+            menu.addItem(error)
+        }
+
+        menu.addItem(.separator())
+        let newRecording = NSMenuItem(
+            title: queuedFlow.map { "New Recording — \($0)" } ?? "New Recording",
+            action: #selector(startRecordingFromDock),
+            keyEquivalent: ""
+        )
+        newRecording.image = symbolImage("record.circle")
+        newRecording.target = self
+        newRecording.isEnabled = canStart
+        menu.addItem(newRecording)
+
+        let pause = NSMenuItem(title: "Pause", action: #selector(pauseRecording), keyEquivalent: "")
+        pause.image = symbolImage("pause.fill")
+        pause.target = self
+        pause.isEnabled = !requestInFlight && state == "RECORDING"
+        menu.addItem(pause)
+
+        let resume = NSMenuItem(title: "Resume", action: #selector(resumeRecording), keyEquivalent: "")
+        resume.image = symbolImage("play.fill")
+        resume.target = self
+        resume.isEnabled = !requestInFlight && state == "PAUSED"
+        menu.addItem(resume)
+
+        menu.addItem(.separator())
+        let close = NSMenuItem(
+            title: "Close Browser Session",
+            action: #selector(closeSession),
+            keyEquivalent: ""
+        )
+        close.image = symbolImage("rectangle.on.rectangle")
+        close.target = self
+        close.isEnabled = !requestInFlight &&
+            (serviceState == "ready" || serviceState == "complete" ||
+             serviceState == "failed" || serviceState == "recovered") &&
+            !isSessionActive
+        menu.addItem(close)
+        return menu
+    }
+
+    func applicationShouldHandleReopen(
+        _ sender: NSApplication,
+        hasVisibleWindows: Bool
+    ) -> Bool {
+        true
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if state == "CLOSED" {
-            return .terminateNow
-        }
-        if requestInFlight {
+        if state == "CLOSED" { return .terminateNow }
+        guard !requestInFlight, !isSessionActive else {
+            lastError = "Stop and save the active recording before quitting."
+            refreshDockTile()
             return .terminateCancel
         }
-        closeSession()
-        return .terminateLater
+        // Quitting the controller does not silently close the authenticated browser service.
+        return .terminateNow
     }
 
-    private func buildStatusItem() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.title = "○ REC"
-        statusItem.button?.target = self
-        statusItem.button?.action = #selector(togglePanel)
-    }
-
-    private func buildPanel() {
-        panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 410, height: 330),
-            styleMask: [.titled, .closable],
-            backing: .buffered,
-            defer: false
-        )
-        panel.title = "Record Flow"
-        panel.level = .floating
-        panel.isFloatingPanel = true
-        panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-
-        stateLabel = NSTextField(labelWithString: "READY — MIC OFF")
-        stateLabel.font = .boldSystemFont(ofSize: 16)
-        flowField = NSTextField(string: "")
-        flowField.placeholderString = "Name this flow"
-        outputLabel = NSTextField(wrappingLabelWithString: "Capture scope: authenticated Chrome page viewport only.")
-        outputLabel.lineBreakMode = .byWordWrapping
-        outputLabel.maximumNumberOfLines = 3
-        levelIndicator = AudioMeterView()
-        levelIndicator.wantsLayer = true
-        levelReadout = NSTextField(labelWithString: "MIC OFF")
-
-        startButton = button("Start", #selector(startRecording))
-        pauseButton = button("Pause", #selector(pauseRecording))
-        resumeButton = button("Resume", #selector(resumeRecording))
-        stopButton = button("Stop", #selector(stopRecording))
-        closeButton = button("Close session", #selector(closeSession))
-
-        let controls = NSStackView(views: [startButton, pauseButton, resumeButton, stopButton])
-        controls.orientation = .horizontal
-        controls.distribution = .fillEqually
-        controls.spacing = 8
-        let meterTitle = NSStackView(views: [
-            NSTextField(labelWithString: "Microphone input level"),
-            levelReadout
-        ])
-        meterTitle.orientation = .horizontal
-        meterTitle.distribution = .equalSpacing
-        meterTitle.widthAnchor.constraint(equalToConstant: 374).isActive = true
-        let stack = NSStackView(views: [
-            stateLabel,
-            NSTextField(labelWithString: "Flow name"),
-            flowField,
-            meterTitle,
-            levelIndicator,
-            outputLabel,
-            controls,
-            closeButton
-        ])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 10
-        stack.edgeInsets = NSEdgeInsets(top: 18, left: 18, bottom: 18, right: 18)
-        for view in [
-            flowField as NSView,
-            outputLabel as NSView,
-            levelIndicator as NSView,
-            controls as NSView
-        ] {
-            view.widthAnchor.constraint(equalToConstant: 374).isActive = true
+    func applicationWillTerminate(_ notification: Notification) {
+        timer?.invalidate()
+        if controllerLockDescriptor >= 0 {
+            var lock = flock()
+            lock.l_type = Int16(F_UNLCK)
+            lock.l_whence = Int16(SEEK_SET)
+            _ = Darwin.fcntl(controllerLockDescriptor, F_SETLK, &lock)
+            Darwin.close(controllerLockDescriptor)
+            controllerLockDescriptor = -1
         }
-        levelIndicator.heightAnchor.constraint(equalToConstant: 18).isActive = true
-        panel.contentView = stack
-        if let visible = NSScreen.main?.visibleFrame {
-            panel.setFrameTopLeftPoint(
-                NSPoint(x: visible.maxX - panel.frame.width - 20, y: visible.maxY - 48)
+    }
+
+    private var isSessionActive: Bool {
+        ["STARTING", "RECORDING", "PAUSING", "PAUSED", "RESUMING", "SAVING"].contains(state) ||
+            statusItem != nil
+    }
+
+    private var canStart: Bool {
+        !requestInFlight &&
+            (serviceState == "ready" || serviceState == "complete" || serviceState == "recovered") &&
+            !isSessionActive
+    }
+
+    private var dockSummary: String {
+        if isSessionActive { return "Record Flow — \(currentFlow ?? "Recording")" }
+        if serviceState == "ready" { return "Record Flow — Ready" }
+        if serviceState == "complete" { return "Record Flow — Ready for another recording" }
+        if serviceState == "recovered" { return "Record Flow — Ready after partial recovery" }
+        if serviceState == "failed" { return "Record Flow — Partial recording needs attention" }
+        if serviceState == "closed" { return "Record Flow — Browser session closed" }
+        return lastError == nil ? "Record Flow — Connecting to browser session" : "Record Flow — Needs attention"
+    }
+
+    private func acquireControllerLock(socketPath: String) -> Bool {
+        let lockPath = (socketPath as NSString).appendingPathExtension("controller-lock") ??
+            socketPath + ".controller-lock"
+        let directory = URL(fileURLWithPath: lockPath).deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
             )
-        } else {
-            panel.center()
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o700],
+                ofItemAtPath: directory.path
+            )
+        } catch {
+            return false
         }
+        let descriptor = Darwin.open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        guard descriptor >= 0 else { return false }
+        var lock = flock()
+        lock.l_type = Int16(F_WRLCK)
+        lock.l_whence = Int16(SEEK_SET)
+        guard Darwin.fcntl(descriptor, F_SETLK, &lock) == 0 else {
+            Darwin.close(descriptor)
+            return false
+        }
+        _ = Darwin.fchmod(descriptor, mode_t(S_IRUSR | S_IWUSR))
+        controllerLockDescriptor = descriptor
+        return true
     }
 
-    private func button(_ title: String, _ action: Selector) -> NSButton {
-        let result = NSButton(title: title, target: self, action: action)
-        result.bezelStyle = .rounded
-        return result
-    }
-
-    @objc private func togglePanel() {
-        if panel.isVisible {
-            panel.orderOut(nil)
-        } else {
-            panel.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-        }
-    }
-
-    @objc private func startRecording() {
-        let flow = flowField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !flow.isEmpty else {
-            setFailure("Enter a name for this recording.")
-            return
-        }
-        state = "STARTING"
-        activeElapsed = 0
+    @objc private func startRecordingFromDock() {
+        guard canStart else { return }
+        let flow = queuedFlow ?? automaticFlowName()
+        queuedFlow = nil
+        currentFlow = flow
+        outputDirectory = nil
+        activeAudio = []
+        lastResult = nil
+        lastResultPath = nil
         lastError = nil
-        updateView()
+        recoveryStarted = false
+        stopRequested = false
+        state = "STARTING"
+        NSApp.dockTile.badgeLabel = nil
+        refreshDockTile()
+
         runBackground {
             do {
                 let prepared = try self.client.request("prepare", values: ["flow": flow])
@@ -617,83 +668,101 @@ private final class RecorderApp: NSObject, NSApplicationDelegate {
                 await MainActor.run {
                     self.outputDirectory = URL(fileURLWithPath: directory)
                     self.activeAudio = []
+                    self.serviceState = "prepared"
+                    self.refreshDockTile()
                 }
                 let audioPath = URL(fileURLWithPath: directory)
                     .appendingPathComponent("segments")
                     .appendingPathComponent(String(format: "audio-%03d.wav", index))
-                try self.microphone.start(path: audioPath)
-                await MainActor.run {
-                    self.state = "STARTING · SYNCING · MIC ON"
-                    self.updateView()
-                }
+                try await self.microphone.start(path: audioPath)
                 _ = try self.client.request("activate")
                 try self.microphone.beginRecording()
                 let started = ProcessInfo.processInfo.systemUptime
                 await MainActor.run {
                     self.recordingStartedUptime = started
+                    self.serviceState = "recording"
                     self.state = "RECORDING"
                     self.lastError = nil
-                    self.updateView()
+                    self.installStopItem()
+                    self.refreshDockTile()
                 }
             } catch {
                 if let report = self.microphone.stop() {
                     await MainActor.run { self.activeAudio.append(report) }
                 }
                 let status = try? self.client.request("status")
-                let serviceState = status?["state"] as? String
-                if serviceState == "prepared" {
-                    let reports = await MainActor.run { self.activeAudio }
-                    if reports.isEmpty {
+                var currentState = status?["state"] as? String
+                let reports = await MainActor.run { self.activeAudio }
+                let segments = (try? Self.encode(reports)) ?? []
+                var recovered: [String: Any]?
+                var canceledBeforeCapture = false
+                if currentState == "prepared" {
+                    if segments.isEmpty {
                         _ = try? self.client.request("cancel-prepare")
-                        await MainActor.run { self.outputDirectory = nil }
+                        currentState = "ready"
+                        canceledBeforeCapture = true
                     } else {
-                        let segments = (try? reports.map {
-                            try JSONSerialization.jsonObject(with: JSONEncoder().encode($0))
-                        }) ?? []
-                        _ = try? self.client.request("recover", values: ["audioSegments": segments])
+                        recovered = try? self.client.request("recover", values: ["audioSegments": segments])
                     }
-                } else if serviceState == "recording" {
-                    _ = try? self.client.request("pause")
-                } else if serviceState == "failed" {
-                    let reports = await MainActor.run { self.activeAudio }
-                    let segments = (try? reports.map {
-                        try JSONSerialization.jsonObject(with: JSONEncoder().encode($0))
-                    }) ?? []
-                    _ = try? self.client.request("recover", values: ["audioSegments": segments])
+                } else if currentState == "recording" || currentState == "paused" {
+                    recovered = try? self.client.request("stop", values: ["audioSegments": segments])
+                } else if currentState == "failed" {
+                    recovered = try? self.client.request("recover", values: ["audioSegments": segments])
                 }
                 await MainActor.run {
-                    if self.outputDirectory != nil {
-                        self.outputLabel.stringValue =
-                            "Partial files preserved locally: \(self.outputDirectory!.path)"
+                    if let recovered {
+                        self.finishResult(recovered)
+                    } else if canceledBeforeCapture {
+                        self.outputDirectory = nil
+                        self.lastResultPath = nil
+                        self.lastResult = "Not saved — capture did not start"
+                        self.serviceState = "ready"
+                        self.state = "READY"
+                        self.lastError = error.localizedDescription
+                        self.refreshDockTile()
+                    } else {
+                        self.serviceState = currentState ?? "unknown"
+                        if self.outputDirectory != nil {
+                            self.lastResultPath = self.outputDirectory
+                            self.lastResult = "Partial — capture did not start cleanly"
+                        }
+                        self.lastError = error.localizedDescription
+                        self.state = self.outputDirectory == nil ? "READY" : "PARTIAL"
+                        self.refreshDockTile()
                     }
-                    self.setFailure(error.localizedDescription)
                 }
             }
         }
     }
 
     @objc private func pauseRecording() {
-        activeElapsed += max(0, ProcessInfo.processInfo.systemUptime - recordingStartedUptime)
-        state = "PAUSING · MIC OFF"
-        _ = microphone.stop().map { activeAudio.append($0) }
-        updateView()
+        guard !requestInFlight, state == "RECORDING" else { return }
+        state = "PAUSING"
+        if let report = microphone.stop() { activeAudio.append(report) }
+        refreshDockTile()
         runBackground {
             do {
-                _ = try self.client.request("pause")
+                let response = try self.client.request("pause")
                 await MainActor.run {
-                    self.state = "PAUSED · MIC OFF"
+                    self.serviceState = response["state"] as? String ?? "paused"
+                    self.state = "PAUSED"
                     self.lastError = nil
-                    self.updateView()
+                    self.refreshDockTile()
                 }
             } catch {
-                await MainActor.run { self.setFailure(error.localizedDescription) }
+                await MainActor.run {
+                    self.lastError = error.localizedDescription
+                    self.state = "ERROR"
+                    self.refreshDockTile()
+                }
             }
         }
     }
 
     @objc private func resumeRecording() {
+        guard !requestInFlight, state == "PAUSED" else { return }
         state = "RESUMING"
-        updateView()
+        refreshDockTile()
         runBackground {
             do {
                 let status = try self.client.request("status")
@@ -704,18 +773,16 @@ private final class RecorderApp: NSObject, NSApplicationDelegate {
                 let audioPath = URL(fileURLWithPath: directory)
                     .appendingPathComponent("segments")
                     .appendingPathComponent(String(format: "audio-%03d.wav", index))
-                try self.microphone.start(path: audioPath)
-                await MainActor.run {
-                    self.state = "RESUMING · SYNCING · MIC ON"
-                    self.updateView()
-                }
+                try await self.microphone.start(path: audioPath)
                 _ = try self.client.request("resume")
                 try self.microphone.beginRecording()
                 await MainActor.run {
                     self.recordingStartedUptime = ProcessInfo.processInfo.systemUptime
+                    self.serviceState = "recording"
                     self.state = "RECORDING"
                     self.lastError = nil
-                    self.updateView()
+                    self.installStopItem()
+                    self.refreshDockTile()
                 }
             } catch {
                 if let report = self.microphone.stop() {
@@ -724,223 +791,352 @@ private final class RecorderApp: NSObject, NSApplicationDelegate {
                 let status = try? self.client.request("status")
                 if status?["state"] as? String == "failed" {
                     let reports = await MainActor.run { self.activeAudio }
-                    let segments = (try? reports.map {
-                        try JSONSerialization.jsonObject(with: JSONEncoder().encode($0))
-                    }) ?? []
-                    _ = try? self.client.request("recover", values: ["audioSegments": segments])
-                } else if status?["state"] as? String == "recording" {
-                    _ = try? self.client.request("pause")
+                    let segments = (try? Self.encode(reports)) ?? []
+                    if let result = try? self.client.request("recover", values: ["audioSegments": segments]) {
+                        await MainActor.run { self.finishResult(result) }
+                        return
+                    }
                 }
-                await MainActor.run { self.setFailure(error.localizedDescription) }
+                await MainActor.run {
+                    self.serviceState = status?["state"] as? String ?? self.serviceState
+                    self.lastError = error.localizedDescription
+                    self.state = "ERROR"
+                    self.refreshDockTile()
+                }
             }
         }
     }
 
     @objc private func stopRecording() {
-        state = "SAVING · MIC OFF"
-        if let stopped = microphone.stop() {
-            activeAudio.append(stopped)
-        }
-        updateView()
+        guard !requestInFlight, !stopRequested, statusItem != nil, isSessionActive else { return }
+        stopRequested = true
+        state = "SAVING"
+        if let report = microphone.stop() { activeAudio.append(report) }
+        refreshDockTile()
         runBackground {
             do {
-                let segments = try self.activeAudio.map { try JSONSerialization.jsonObject(with: JSONEncoder().encode($0)) }
                 let current = try self.client.request("status")
+                let reports = await MainActor.run { self.activeAudio }
+                let segments = try Self.encode(reports)
                 let response: [String: Any]
                 if current["state"] as? String == "failed" {
                     response = try self.client.request("recover", values: ["audioSegments": segments])
+                } else if current["state"] as? String == "complete" {
+                    response = current
                 } else {
                     response = try self.client.request("stop", values: ["audioSegments": segments])
                 }
-                await MainActor.run {
-                    if response["state"] as? String == "complete",
-                       response["audioSource"] as? String == "microphone" {
-                        self.state = "SAVED"
-                    } else if response["state"] as? String == "complete" {
-                        self.state = "SAVED · VIDEO ONLY"
-                    } else {
-                        self.state = "SAVED · PARTIAL"
-                    }
-                    self.lastError = nil
-                    if let directory = response["outputDirectory"] as? String {
-                        self.outputLabel.stringValue = "Saved locally: \(directory)"
-                    }
-                    self.activeAudio = []
-                    self.updateView()
-                }
+                await MainActor.run { self.finishResult(response) }
             } catch {
-                await MainActor.run { self.setFailure(error.localizedDescription) }
+                await MainActor.run {
+                    self.serviceState = "unknown"
+                    self.finishUnknownResult(error.localizedDescription)
+                }
             }
         }
     }
 
     @objc private func closeSession() {
-        state = "CLOSING · MIC OFF"
-        if let stopped = microphone.stop() {
-            activeAudio.append(stopped)
-        }
-        updateView()
+        guard !requestInFlight, !isSessionActive,
+              serviceState == "ready" || serviceState == "complete" ||
+              serviceState == "failed" || serviceState == "recovered" else { return }
+        state = "CLOSING"
+        refreshDockTile()
         runBackground {
-            let serviceState = (try? self.client.request("status"))?["state"] as? String
-            if serviceState == "recording" || serviceState == "paused" {
-                let segments = try? self.activeAudio.map {
-                    try JSONSerialization.jsonObject(with: JSONEncoder().encode($0))
+            do {
+                _ = try self.client.request("close")
+                await MainActor.run {
+                    self.serviceState = "closed"
+                    self.state = "CLOSED"
+                    self.refreshDockTile()
+                    NSApp.terminate(nil)
                 }
-                _ = try? self.client.request("stop", values: ["audioSegments": segments ?? []])
-            } else if serviceState == "failed" {
-                let segments = try? self.activeAudio.map {
-                    try JSONSerialization.jsonObject(with: JSONEncoder().encode($0))
+            } catch {
+                await MainActor.run {
+                    self.state = "READY"
+                    self.lastError = error.localizedDescription
+                    self.refreshDockTile()
                 }
-                _ = try? self.client.request("recover", values: ["audioSegments": segments ?? []])
-            }
-            _ = try? self.client.request("close")
-            await MainActor.run {
-                self.state = "CLOSED"
-                self.updateView()
-                NSApp.terminate(nil)
             }
         }
+    }
+
+    @objc private func openLastRecording() {
+        guard let lastResultPath else { return }
+        NSWorkspace.shared.open(lastResultPath)
     }
 
     private func runBackground(_ operation: @escaping () async -> Void) {
         guard !requestInFlight else { return }
         requestInFlight = true
-        updateView()
+        refreshDockTile()
         Task.detached {
             await operation()
             await MainActor.run {
                 self.requestInFlight = false
-                self.updateView()
+                self.refreshDockTile()
             }
         }
     }
 
     private func tick() {
-        let actualMic = microphone.isCapturing
-        let level = actualMic ? Double(microphone.level) : 0
-        levelIndicator.level = CGFloat(level)
-        levelReadout.stringValue = actualMic ? "\(Int(level * 100))%" : "MIC OFF"
-        if state == "RECORDING" && microphone.hasWriteError {
-            failMicrophone("The microphone audio file could not be written. Stop and inspect the saved segments.")
-        } else if state == "RECORDING" && !microphone.isCapturing {
-            failMicrophone("Microphone capture stopped. Browser capture is pausing.")
-        }
-        if !statusPollInFlight {
-            statusPollInFlight = true
-            let recorderClient = client!
-            let microphoneActive = microphone.isCapturing
-            let microphoneLevel = Double(microphone.level)
-            Task.detached {
-                let status = try? recorderClient.request(
-                    "heartbeat",
-                    values: [
-                        "microphoneActive": microphoneActive,
-                        "microphoneLevel": microphoneLevel
-                    ]
-                )
-                await MainActor.run {
-                    if let status {
-                        self.lastServiceResponse = Date()
-                        if status["state"] as? String == "failed" && !self.state.hasPrefix("ERROR") {
-                            if let report = self.microphone.stop() {
-                                self.activeAudio.append(report)
-                            }
-                            self.setFailure("Browser capture stopped. The microphone is now off.")
-                            let values = (try? self.activeAudio.map {
-                                try JSONSerialization.jsonObject(with: JSONEncoder().encode($0))
-                            }) ?? []
-                            Task.detached {
-                                _ = try? recorderClient.request("recover", values: ["audioSegments": values])
+        guard client != nil, !statusPollInFlight else { return }
+        statusPollInFlight = true
+        let microphoneActive = microphone.isCapturing
+        let microphoneLevel = Double(microphone.level)
+        let recorderClient = client!
+        let initialCheck = !initialStatusChecked
+        Task.detached {
+            let status = try? recorderClient.request(
+                initialCheck ? "status" : "heartbeat",
+                values: initialCheck ? [:] : [
+                    "microphoneActive": microphoneActive,
+                    "microphoneLevel": microphoneLevel
+                ]
+            )
+            await MainActor.run {
+                var initialRecovery: String?
+                if let status {
+                    self.lastServiceResponse = Date()
+                    if initialCheck { self.initialStatusChecked = true }
+                    let previousServiceState = self.serviceState
+                    self.serviceState = status["state"] as? String ?? "unknown"
+                    if let directory = status["outputDirectory"] as? String,
+                       self.outputDirectory == nil,
+                       ["recording", "paused", "prepared", "failed"].contains(self.serviceState) {
+                        self.outputDirectory = URL(fileURLWithPath: directory)
+                        self.lastResultPath = self.outputDirectory
+                        self.currentFlow = status["flowName"] as? String
+                    }
+                    if initialCheck && ["recording", "paused"].contains(self.serviceState) {
+                        self.state = "SAVING"
+                        self.lastError = "The previous controller ended; preserving a partial recording."
+                        initialRecovery = "controller-lost"
+                    } else if initialCheck && self.serviceState == "prepared" {
+                        initialRecovery = "cancel-prepare"
+                    }
+                    if let queued = status["queuedFlow"] as? String, !queued.isEmpty,
+                       !self.isSessionActive {
+                        self.queuedFlow = queued
+                    }
+                    if self.serviceState == "failed", self.outputDirectory != nil,
+                       !self.requestInFlight, !self.recoveryStarted {
+                        self.recoveryStarted = true
+                        if let report = self.microphone.stop() { self.activeAudio.append(report) }
+                        self.state = "SAVING"
+                        self.refreshDockTile()
+                        let reports = self.activeAudio
+                        let segments = (try? Self.encode(reports)) ?? []
+                        let client = self.client!
+                        self.runBackground {
+                            let result = try? client.request("recover", values: ["audioSegments": segments])
+                            await MainActor.run {
+                                if let result {
+                                    self.finishResult(result)
+                                } else {
+                                    self.finishUnknownResult("Browser capture failed; partial files were preserved.")
+                                }
                             }
                         }
-                    } else if ["RECORDING", "PAUSED · MIC OFF", "PAUSING · MIC OFF"].contains(self.state),
-                              Date().timeIntervalSince(self.lastServiceResponse) > 3 {
-                        if let report = self.microphone.stop() {
-                            self.activeAudio.append(report)
-                        }
-                        self.setFailure("Recorder service was lost. The microphone is now off.")
-                        if let outputDirectory = self.outputDirectory {
-                            self.outputLabel.stringValue =
-                                "Partial files preserved locally: \(outputDirectory.path)"
+                    } else if previousServiceState == "unknown" && self.serviceState == "recording" &&
+                                !self.isSessionActive {
+                        self.lastError = "A recording was active before the controller reconnected."
+                    }
+                } else if self.isSessionActive,
+                          Date().timeIntervalSince(self.lastServiceResponse) > 3 {
+                    if let report = self.microphone.stop() { self.activeAudio.append(report) }
+                    self.state = "PARTIAL"
+                    self.lastResult = "Partial — recorder service disconnected"
+                    self.lastResultPath = self.outputDirectory
+                    self.lastError = "Microphone is off. Browser service could not confirm the save."
+                    self.removeStopItem()
+                    self.refreshDockTile()
+                }
+                self.statusPollInFlight = false
+                self.refreshDockTile()
+                if let initialRecovery {
+                    let client = self.client!
+                    self.runBackground {
+                        do {
+                            if initialRecovery == "controller-lost" {
+                                _ = try client.request("controller-lost")
+                                let result = try client.request(
+                                    "recover",
+                                    values: ["audioSegments": [[String: Any]]()]
+                                )
+                                await MainActor.run {
+                                    self.finishResult(result)
+                                    self.lastResult = "Partial — controller ended during capture"
+                                    self.state = "PARTIAL"
+                                    self.lastError = "Browser output was preserved; microphone narration may be incomplete."
+                                    self.refreshDockTile()
+                                }
+                            } else {
+                                _ = try client.request("cancel-prepare")
+                                await MainActor.run {
+                                    self.serviceState = "ready"
+                                    self.state = "READY"
+                                    self.lastResult = "Not saved — capture had not started"
+                                    self.lastResultPath = nil
+                                    self.outputDirectory = nil
+                                    self.refreshDockTile()
+                                }
+                            }
+                        } catch {
+                            await MainActor.run {
+                                self.finishUnknownResult(
+                                    "The interrupted recording could not be finalized: \(error.localizedDescription)"
+                                )
+                            }
                         }
                     }
-                    if let queued = status?["queuedFlow"] as? String, !queued.isEmpty,
-                       self.state == "READY" || self.state == "SAVED" {
-                        self.flowField.stringValue = queued
-                    }
-                    self.statusPollInFlight = false
-                    self.updateView()
                 }
             }
         }
     }
 
-    private func setFailure(_ message: String) {
-        state = "ERROR · MIC OFF"
-        lastError = message
-        updateView()
+    private func installStopItem() {
+        guard statusItem == nil else { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = item.button {
+            button.title = ""
+            button.setAccessibilityIdentifier("record-flow-stop-button")
+            button.target = self
+            button.action = #selector(stopRecording)
+        }
+        statusItem = item
+        refreshStopButton()
     }
 
-    private func failMicrophone(_ message: String) {
-        if let report = microphone.stop() {
-            activeAudio.append(report)
-        }
-        setFailure(message)
-        let recorderClient = client!
-        Task.detached {
-            _ = try? recorderClient.request("pause")
-        }
+    private func removeStopItem() {
+        guard let statusItem else { return }
+        NSStatusBar.system.removeStatusItem(statusItem)
+        self.statusItem = nil
     }
 
-    private func updateView() {
-        let actualMic = microphone.isCapturing
-        stateLabel.stringValue = lastError ?? state
-        stateLabel.textColor = actualMic ? .systemRed : (lastError == nil ? .labelColor : .systemOrange)
-        if actualMic && state == "RECORDING" {
-            let elapsed = max(0, Int(activeElapsed +
-                ProcessInfo.processInfo.systemUptime - recordingStartedUptime))
-            statusItem.button?.title =
-                String(format: "🔴 REC %02d:%02d", elapsed / 60, elapsed % 60)
-        } else if actualMic &&
-                    (state.hasPrefix("STARTING") || state.hasPrefix("RESUMING")) {
-            statusItem.button?.title = "🔴 SYNCING"
-        } else if state.hasPrefix("PAUSED") {
-            let elapsed = max(0, Int(activeElapsed))
-            statusItem.button?.title =
-                String(format: "Ⅱ %02d:%02d OFF", elapsed / 60, elapsed % 60)
+    private func finishResult(_ response: [String: Any]) {
+        serviceState = response["state"] as? String ?? serviceState
+        let complete = serviceState == "complete"
+        let audio = response["audioSource"] as? String
+        if complete {
+            lastResult = audio == "microphone" ? "Saved" : "Saved — video only"
+            state = audio == "microphone" ? "SAVED" : "SAVED · VIDEO ONLY"
+            NSApp.dockTile.badgeLabel = "✓"
         } else {
-            statusItem.button?.title = actualMic ? "🔴 MIC ON" : "○ MIC OFF"
+            lastResult = "Partial — inspect the saved files"
+            state = "PARTIAL"
+            NSApp.dockTile.badgeLabel = "!"
         }
-        statusItem.button?.contentTintColor =
-            actualMic ? NSColor.systemRed : NSColor.secondaryLabelColor
-        let canStart = !requestInFlight && (state == "READY" || state == "SAVED" || state.hasPrefix("ERROR"))
-        startButton.isEnabled = canStart
-        flowField.isEnabled = canStart
-        pauseButton.isEnabled = !requestInFlight && state == "RECORDING"
-        resumeButton.isEnabled = !requestInFlight && state.hasPrefix("PAUSED")
-        stopButton.isEnabled = !requestInFlight &&
-            (state == "RECORDING" || state.hasPrefix("PAUSED") ||
-             (state.hasPrefix("ERROR") && outputDirectory != nil))
-        closeButton.isEnabled = !requestInFlight &&
-            (state == "READY" || state == "SAVED" || state.hasPrefix("ERROR") ||
-             state == "RECORDING" || state.hasPrefix("PAUSED"))
-        if !actualMic {
-            levelIndicator.level = 0
-            levelReadout.stringValue = "MIC OFF"
+        if let path = response["outputDirectory"] as? String {
+            lastResultPath = URL(fileURLWithPath: path)
+            outputDirectory = lastResultPath
+        } else {
+            lastResultPath = outputDirectory
         }
-        if lastError == nil {
-            if state == "READY" {
-                outputLabel.stringValue = "Capture scope: authenticated Chrome page viewport only. Audio stays local."
-            } else if let outputDirectory, state == "SAVED" {
-                outputLabel.stringValue = "Saved locally: \(outputDirectory.path)"
-            } else if state.hasPrefix("PAUSED") {
-                outputLabel.stringValue = "Microphone and browser capture are paused. Resume when ready."
-            } else if state == "RECORDING" {
-                outputLabel.stringValue = "Recording browser viewport and microphone narration locally."
-            } else if state.contains("SYNCING") {
-                outputLabel.stringValue =
-                    "Microphone is live for sync; wait for RECORDING before demonstrating."
+        currentFlow = currentFlow ?? (response["flowName"] as? String)
+        lastError = response["error"] as? String
+        activeAudio = []
+        recoveryStarted = false
+        removeStopItem()
+        refreshDockTile()
+    }
+
+    private func finishUnknownResult(_ message: String) {
+        state = "PARTIAL"
+        lastResult = "Partial — save could not be confirmed"
+        lastResultPath = outputDirectory
+        lastError = message
+        recoveryStarted = true
+        removeStopItem()
+        NSApp.dockTile.badgeLabel = "!"
+        refreshDockTile()
+    }
+
+    private func refreshDockTile() {
+        refreshStopButton()
+        // The Dock menu is the only idle control surface; no idle status-bar item is created.
+    }
+
+    private func refreshStopButton() {
+        guard let button = statusItem?.button else { return }
+        let saving = state == "SAVING"
+        button.title = ""
+        button.imagePosition = .imageOnly
+        button.image = saving
+            ? symbolImage("hourglass", description: "Saving recording")
+            : stopTemplateImage ?? symbolImage("stop.circle", description: "Stop and save recording")
+        // labelColor resolves to black or white in the menu bar's active appearance.
+        button.contentTintColor = saving ? .secondaryLabelColor : .labelColor
+        button.toolTip = saving
+            ? "Saving Record Flow…"
+            : "Stop and save this Record Flow recording"
+        button.setAccessibilityLabel(saving ? "Saving recording" : "Stop and save recording")
+        button.setAccessibilityHelp(
+            saving
+                ? "The recording is being finalized."
+                : "Click once to stop capture and save the recording."
+        )
+        button.isEnabled = !requestInFlight && !stopRequested
+    }
+
+    private static func loadStopTemplateImage() -> NSImage? {
+        let representations: [(name: String, pixels: Int)] = [
+            ("RecordFlowStopTemplate", 18),
+            ("RecordFlowStopTemplate@2x", 36),
+        ]
+        let image = NSImage(size: NSSize(width: 18, height: 18))
+        var loadedRepresentation = false
+        for item in representations {
+            guard let url = Bundle.main.url(
+                forResource: item.name,
+                withExtension: "png"
+            ),
+                  let data = try? Data(contentsOf: url),
+                  let representation = NSBitmapImageRep(data: data),
+                  representation.pixelsWide == item.pixels,
+                  representation.pixelsHigh == item.pixels else {
+                continue
             }
+            representation.size = NSSize(width: 18, height: 18)
+            image.addRepresentation(representation)
+            loadedRepresentation = true
+        }
+        guard loadedRepresentation else { return nil }
+        image.isTemplate = true
+        return image
+    }
+
+    private func symbolImage(
+        _ name: String,
+        description: String? = nil
+    ) -> NSImage? {
+        guard let image = NSImage(
+            systemSymbolName: name,
+            accessibilityDescription: description
+        )?.withSymbolConfiguration(
+            NSImage.SymbolConfiguration(pointSize: 16, weight: .regular)
+        ) else {
+            return nil
+        }
+        image.isTemplate = true
+        return image
+    }
+
+    private func automaticFlowName() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.current
+        formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        return "Recording \(formatter.string(from: Date()))"
+    }
+
+    private static func encode(_ reports: [AudioSegmentReport]) throws -> [[String: Any]] {
+        try reports.map {
+            guard let value = try JSONSerialization.jsonObject(with: JSONEncoder().encode($0))
+                    as? [String: Any] else {
+                throw RecorderError.invalidResponse
+            }
+            return value
         }
     }
 }

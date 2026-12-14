@@ -106,7 +106,7 @@ class BrowserRecorder:
                 raise BrowserCaptureError("A flow is already recording.")
             if self._state == "paused":
                 raise BrowserCaptureError("Resume or stop the paused flow before starting another.")
-            if self._state not in {"ready", "complete"}:
+            if self._state not in {"ready", "complete", "recovered"}:
                 raise BrowserCaptureError("The recorder is not ready.")
             try:
                 self._current_directory, self._manifest = create_recording(
@@ -296,8 +296,9 @@ class BrowserRecorder:
                 or self._current_directory is None
             ):
                 raise BrowserCaptureError("There is no partial recording to recover.")
+            directory = self._current_directory.resolve()
             clean_segments = []
-            segments_directory = (self._current_directory / "segments").resolve()
+            segments_directory = (directory / "segments").resolve()
             for item in audio_segments:
                 if not isinstance(item, dict):
                     raise BrowserCaptureError("Audio segment metadata is invalid.")
@@ -329,8 +330,55 @@ class BrowserRecorder:
                         "frames": _safe_int(item.get("frames")),
                     }
                 )
+            clean_video_segments = []
+            raw_video_segments = self._manifest.get("segments")
+            if not isinstance(raw_video_segments, list):
+                raise BrowserCaptureError("The partial browser segment inventory is invalid.")
+            for item in raw_video_segments:
+                if not isinstance(item, dict):
+                    raise BrowserCaptureError("The partial browser segment inventory is invalid.")
+                raw_path = item.get("path")
+                if isinstance(raw_path, str):
+                    path = Path(raw_path)
+                    if not path.is_absolute():
+                        path = directory / path
+                else:
+                    name = item.get("file")
+                    if not isinstance(name, str) or Path(name).is_absolute():
+                        raise BrowserCaptureError("A partial browser segment path is invalid.")
+                    path = directory / name
+                if path.is_symlink():
+                    raise BrowserCaptureError("A partial browser segment must not be a symbolic link.")
+                path = path.resolve()
+                if (
+                    not path.is_relative_to(segments_directory)
+                    or not re.fullmatch(r"browser-\d{3,}\.mp4", path.name)
+                    or not path.is_file()
+                    or path.stat().st_size == 0
+                ):
+                    raise BrowserCaptureError("A partial browser video segment is missing.")
+                record = {
+                    key: value for key, value in item.items()
+                    if key not in {"path", "file"}
+                }
+                record["file"] = str(path.relative_to(directory))
+                clean_video_segments.append(record)
+
+            now_wall_ns = time.time_ns()
+            now_monotonic_ns = time.monotonic_ns()
+            self._manifest["segments"] = clean_video_segments
             self._manifest["audioSegments"] = clean_segments
             self._manifest["audioSource"] = "microphone" if clean_segments else "not-started"
+            self._manifest["counts"] = {
+                "actions": self._events,
+                "snapshots": self._snapshots,
+                "videoFrames": self._frames,
+            }
+            self._manifest.setdefault("stoppedWallTimeNs", now_wall_ns)
+            self._manifest.setdefault("stoppedMonotonicNs", now_monotonic_ns)
+            self._manifest["clockCalibration"] = {
+                "wallMinusMonotonicNs": now_wall_ns - now_monotonic_ns
+            }
             self._manifest["recovery"] = {
                 "status": "partial",
                 "reason": (
@@ -342,13 +390,13 @@ class BrowserRecorder:
             self._manifest["status"] = "incomplete"
             self._manifest["error"] = "Recording ended before a complete browser capture."
             self._manifest["captureGaps"] = self._capture_gaps
-            finalize_hashes(self._current_directory, self._manifest)
-            self._state = "failed"
+            finalize_hashes(directory, self._manifest)
+            self._state = "recovered"
             return self.status()
 
     def controller_lost(self) -> None:
-        """Stop capture and leave a partial manifest if the native controls vanish."""
-        self._fail("Recording control panel was lost.")
+        """Stop capture and leave a partial manifest if the native controller vanishes."""
+        self._fail("Recording controller was lost.")
 
     def _capture_loop(self) -> None:
         try:
@@ -381,6 +429,9 @@ class BrowserRecorder:
                 if state == "pausing":
                     self._capture_boundary(mark_paused=True)
                     self._finish_segment()
+                    # Frame intervals must not span an intentional pause; the
+                    # next segment starts a fresh gap-measurement interval.
+                    self._last_tick_ns = None
                     self._segment_boundary.set()
                     while self._state == "pausing":
                         self._condition.wait(timeout=0.25)
@@ -835,7 +886,7 @@ class BrowserRecorder:
     def _fail(self, message: str) -> None:
         with self._driver_lock:
             with self._condition:
-                if self._state in {"ready", "complete", "failed"}:
+                if self._state in {"ready", "complete", "recovered", "failed"}:
                     return
                 self._error = message
                 if self._segment is not None:

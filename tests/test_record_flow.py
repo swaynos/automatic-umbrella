@@ -1,4 +1,6 @@
 import json
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 import shutil
 import sys
@@ -6,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from selenium.webdriver.support.ui import Select
 from selenium.webdriver.chrome.options import Options
@@ -17,6 +19,7 @@ from recording.artifacts import create_recording
 from recording.browser import BrowserCaptureError, BrowserRecorder
 from recording.privacy import safe_flow_name, safe_identifier, safe_text, safe_url
 from recording.validation import ValidationError, verify_recording
+import record_flow
 from record_flow import RecorderService
 
 
@@ -33,6 +36,10 @@ class PrivacyTests(unittest.TestCase):
         self.assertNotIn("token", value)
         encoded = safe_url("https://example.test/account/me%40example.test")
         self.assertEqual(encoded, "https://example.test/account/[redacted]")
+        self.assertEqual(
+            safe_url("http://[::1]:18765/?token=private"),
+            "http://[::1]:18765/",
+        )
 
     def test_display_text_rejects_secrets_and_personal_data(self):
         for value in (TEST_PASSWORD, "code 123456", "me@example.test"):
@@ -100,6 +107,10 @@ class RecorderServiceTests(unittest.TestCase):
             self.assertEqual(off["microphoneLevel"], 0)
             queued = service.handle({"command": "set-flow", "flow": "First flow"})
             self.assertEqual(queued["queuedFlow"], "First flow")
+            cleared = service.handle({"command": "clear-flow"})
+            self.assertIsNone(cleared["queuedFlow"])
+            queued = service.handle({"command": "set-flow", "flow": "First flow"})
+            self.assertEqual(queued["queuedFlow"], "First flow")
             prepared = service.handle({"command": "prepare"})
             first_dir = Path(prepared["outputDirectory"])
             self.assertEqual(prepared["state"], "prepared")
@@ -113,6 +124,76 @@ class RecorderServiceTests(unittest.TestCase):
             second = service.handle({"command": "prepare"})
             self.assertNotEqual(first_dir, Path(second["outputDirectory"]))
             service.handle({"command": "cancel-prepare"})
+
+    def test_controller_loss_command_stops_microphone_and_marks_capture_partial(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as temporary:
+            service = RecorderService(
+                Mock(),
+                Path(temporary) / "recordings",
+                Path(temporary) / "status.json",
+            )
+            state = {"value": "recording"}
+            recorder = Mock()
+            recorder.status.side_effect = lambda: {
+                "state": state["value"],
+                "audioSource": "not-started",
+                "outputDirectory": str(Path(temporary) / "partial"),
+            }
+
+            def controller_lost():
+                state["value"] = "failed"
+
+            recorder.controller_lost.side_effect = controller_lost
+            service.recorder = recorder
+            service._microphone_active = True
+            service._microphone_level = 0.5
+            result = service.handle({"command": "controller-lost"})
+            recorder.controller_lost.assert_called_once_with()
+            self.assertFalse(service._microphone_active)
+            self.assertEqual(service._microphone_level, 0)
+            self.assertEqual(result["state"], "failed")
+
+
+class RecorderLauncherTests(unittest.TestCase):
+    @patch("record_flow._ensure_native_app")
+    @patch("record_flow._ensure_service")
+    @patch("record_flow._request")
+    def test_automatic_dock_launch_clears_stale_name_without_starting_capture(
+        self, request, _ensure_service, ensure_native
+    ):
+        request.return_value = {"queuedFlow": None, "state": "ready"}
+        output = StringIO()
+        with patch("sys.argv", ["record_flow.py", "record"]), redirect_stdout(output):
+            result = record_flow.main()
+        self.assertEqual(result, 0)
+        request.assert_called_once_with("clear-flow")
+        ensure_native.assert_called_once_with()
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["state"], "ready")
+        self.assertEqual(payload["flowName"], "automatic")
+        self.assertFalse(payload["recordingStarted"])
+
+    @patch("record_flow._ensure_native_app")
+    @patch("record_flow._ensure_service")
+    @patch("record_flow._request")
+    def test_explicit_cli_name_is_queued_for_dock_start(
+        self, request, _ensure_service, ensure_native
+    ):
+        request.return_value = {"queuedFlow": "Named flow", "state": "ready"}
+        output = StringIO()
+        with patch(
+            "sys.argv",
+            ["record_flow.py", "record", "--flow", "Named flow"],
+        ), redirect_stdout(output):
+            result = record_flow.main()
+        self.assertEqual(result, 0)
+        request.assert_called_once_with("set-flow", flow="Named flow")
+        ensure_native.assert_called_once_with()
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["flowName"], "Named flow")
+        self.assertFalse(payload["recordingStarted"])
 
 
 class AudioPathTests(unittest.TestCase):
@@ -227,7 +308,9 @@ class BrowserCaptureEndToEndTests(unittest.TestCase):
         self.recorder.pause()
         self._browser_action(lambda: self.driver.find_element("id", "paused-only").click())
         self._browser_action(lambda: self.driver.find_element("id", "note").send_keys(TEST_TEXT))
-        time.sleep(0.3)
+        # Cross the one-second gap threshold to prove an intentional pause is
+        # excluded from capture-gap accounting.
+        time.sleep(1.2)
         resumed = self.recorder.resume()
         self.assertEqual(resumed["segmentIndex"], 1)
 
@@ -398,8 +481,20 @@ class BrowserCaptureEndToEndTests(unittest.TestCase):
         self.assertEqual(self.recorder.status()["state"], "failed")
         manifest = json.loads((directory / "manifest.json").read_text())
         self.assertEqual(manifest["status"], "incomplete")
-        self.assertEqual(manifest["error"], "Recording control panel was lost.")
+        self.assertEqual(manifest["error"], "Recording controller was lost.")
         self.assertTrue((directory / "segments" / "browser-000.mp4").is_file())
+        recovered = self.recorder.recover([])
+        self.assertEqual(recovered["state"], "recovered")
+        self.assertEqual(
+            json.loads((directory / "manifest.json").read_text())["status"],
+            "incomplete",
+        )
+        next_flow = self.recorder.start("After controller recovery")
+        self.assertNotEqual(next_flow["outputDirectory"], started["outputDirectory"])
+        self._wait_for(lambda: self.recorder.status()["videoFrames"] >= 3)
+        saved = self.recorder.stop()
+        self.assertEqual(saved["state"], "complete")
+        self.assertEqual(saved["outputDirectory"], next_flow["outputDirectory"])
 
     def test_stop_while_paused_discards_events_across_next_flow(self):
         first = self.recorder.start("Paused flow")
@@ -444,13 +539,18 @@ class BrowserCaptureEndToEndTests(unittest.TestCase):
                 "frames": 48,
             }]
         )
-        self.assertEqual(recovered["state"], "failed")
+        self.assertEqual(recovered["state"], "recovered")
         manifest = json.loads((directory / "manifest.json").read_text())
         self.assertEqual(manifest["status"], "incomplete")
+        self.assertEqual(manifest["recovery"]["status"], "partial")
         self.assertEqual(
             manifest["audioSegments"][0]["firstSampleMonotonicNs"],
             513_287_315_842_791,
         )
+        video_segment = manifest["segments"][0]
+        self.assertEqual(video_segment["file"], "segments/browser-000.mp4")
+        self.assertNotIn("path", video_segment)
+        self.assertNotIn(str(directory), json.dumps(manifest))
         self.assertIn("segments/audio-000.wav", manifest["artifacts"])
         self.assertIn("segments/browser-000.mp4", manifest["artifacts"])
 

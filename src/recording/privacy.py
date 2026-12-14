@@ -55,6 +55,8 @@ def safe_url(value: object) -> str | None:
         if parsed.username or parsed.password:
             return None
         host = parsed.hostname.encode("idna").decode("ascii").lower()
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
         if parsed.port:
             host = f"{host}:{parsed.port}"
         segments = []
