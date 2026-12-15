@@ -207,10 +207,52 @@ def verify_recording(directory: Path, *, expected_secrets: tuple[str, ...] = ())
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("formatVersion") != 1 or manifest.get("status") not in {"video-only", "complete"}:
         raise ValidationError("Recording manifest has an unsupported or incomplete status.")
-    if manifest.get("audioSource") not in {"not-implemented", "microphone", "synthetic"}:
+    audio_mode = manifest.get("audioMode")
+    if audio_mode is not None and (
+        not isinstance(audio_mode, str) or audio_mode not in {"none", "microphone"}
+    ):
+        raise ValidationError("Recording manifest has an invalid requested audio mode.")
+    if manifest.get("audioSource") not in {
+        "not-implemented", "none", "microphone", "synthetic"
+    }:
         raise ValidationError("Recording manifest has an invalid audio source.")
+    if audio_mode == "none":
+        if (
+            not isinstance(manifest.get("audioSelection"), str)
+            or manifest.get("audioSelection") != "none"
+            or manifest.get("audioDevice") is not None
+            or manifest.get("audioSource") != "none"
+        ):
+            raise ValidationError("Video-only selection metadata is inconsistent.")
+        if (directory / "commentary.wav").exists() or list(
+            (directory / "segments").glob("audio-*.wav")
+        ):
+            raise ValidationError("Video-only recording contains microphone audio.")
+    elif audio_mode == "microphone":
+        selection = manifest.get("audioSelection")
+        if not isinstance(selection, str) or selection not in {"system-default", "device"}:
+            raise ValidationError("Microphone selection metadata is invalid.")
+        device = manifest.get("audioDevice")
+        if (
+            not isinstance(device, dict)
+            or not isinstance(device.get("uid"), str)
+            or not device["uid"]
+            or not isinstance(device.get("name"), str)
+            or not device["name"]
+        ):
+            raise ValidationError("Resolved microphone metadata is missing.")
+        if manifest.get("status") == "video-only":
+            raise ValidationError(
+                "An audio-enabled recording cannot pass without microphone audio."
+            )
+    elif audio_mode is None and manifest.get("status") == "video-only":
+        # Backward compatibility for recordings created before audio selection.
+        if manifest.get("audioSource") != "not-implemented":
+            raise ValidationError("Legacy video-only metadata is invalid.")
     if manifest.get("status") == "complete" and manifest.get("audioSource") != "microphone":
         raise ValidationError("A complete recording must contain microphone narration.")
+    if manifest.get("status") == "complete" and audio_mode == "none":
+        raise ValidationError("Video-only recordings cannot contain narration.")
     if manifest.get("status") == "complete":
         synchronization = manifest.get("synchronization", {})
         offset = synchronization.get("maxAbsoluteOffsetMs")
@@ -368,6 +410,9 @@ def verify_recording(directory: Path, *, expected_secrets: tuple[str, ...] = ())
         "actions": len(events),
         "snapshots": len(list((directory / "snapshots").glob("*.json"))),
         "audioSource": manifest["audioSource"],
+        "audioMode": audio_mode or "legacy",
+        "audioSelection": manifest.get("audioSelection", "legacy"),
+        "audioDevice": manifest.get("audioDevice"),
         "videoFrames": manifest.get("counts", {}).get("videoFrames", 0),
         "pauseCount": len(manifest.get("pauses", [])),
         "captureGaps": len(manifest.get("captureGaps", [])),

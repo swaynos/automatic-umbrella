@@ -14,8 +14,35 @@ from .privacy import safe_flow_name
 DEFAULT_RECORDING_ROOT = Path(__file__).resolve().parents[2] / "recordings"
 
 
-def create_recording(flow_name: str, root: Path = DEFAULT_RECORDING_ROOT) -> tuple[Path, dict]:
+def create_recording(
+    flow_name: str,
+    root: Path = DEFAULT_RECORDING_ROOT,
+    *,
+    audio_mode: str = "none",
+    audio_selection: str = "none",
+    audio_device: dict | None = None,
+) -> tuple[Path, dict]:
     display, slug = safe_flow_name(flow_name)
+    if not isinstance(audio_mode, str) or audio_mode not in {"none", "microphone"}:
+        raise ValueError("Audio mode must be none or microphone.")
+    if not isinstance(audio_selection, str) or audio_selection not in {
+        "none", "system-default", "device"
+    }:
+        raise ValueError("Audio selection is invalid.")
+    if (audio_mode == "none") != (audio_selection == "none"):
+        raise ValueError("Audio mode and selection do not agree.")
+    if audio_mode == "microphone":
+        if (
+            not isinstance(audio_device, dict)
+            or not isinstance(audio_device.get("uid"), str)
+            or not audio_device["uid"]
+            or not isinstance(audio_device.get("name"), str)
+            or not audio_device["name"]
+        ):
+            raise ValueError("A resolved audio input device is required.")
+        audio_device = {"uid": audio_device["uid"], "name": audio_device["name"]}
+    elif audio_device is not None:
+        raise ValueError("Video-only recordings must not specify an audio device.")
     root = Path(root).expanduser().resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(root, 0o700)
@@ -35,6 +62,9 @@ def create_recording(flow_name: str, root: Path = DEFAULT_RECORDING_ROOT) -> tup
         "status": "ready",
         "captureScope": "selected Chrome window viewport only",
         "audioSource": "not-started",
+        "audioMode": audio_mode,
+        "audioSelection": audio_selection,
+        "audioDevice": audio_device,
         "createdWallTimeNs": time.time_ns(),
         "createdMonotonicNs": time.monotonic_ns(),
         "segments": [],

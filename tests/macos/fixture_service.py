@@ -69,6 +69,7 @@ class Service:
         self.microphone_level = 0.0
         self.controller_connected = False
         self.queued_flow: str | None = None
+        self.audio_mode = "none"
         self.prepare_count = 0
         self.activate_count = 0
         self.pause_count = 0
@@ -76,6 +77,7 @@ class Service:
         self.stop_count = 0
         self.recover_count = 0
         self.cancel_prepare_count = 0
+        self.test_simulate_audio_input_loss = False
         self.http_server: ThreadingHTTPServer | None = None
         self.control_server: UnixServer | None = None
 
@@ -107,8 +109,14 @@ class Service:
         live_identity = self.live_browser_identity()
         if self.microphone_active:
             audio_status = "capturing"
+        elif result.get("audioMode") == "none" and state in {
+            "prepared", "recording", "pausing", "paused", "stopping", "complete"
+        }:
+            audio_status = "video-only"
         elif audio_source == "microphone":
             audio_status = "saved" if state == "complete" else "partial"
+        elif audio_source in {"microphone-partial", "missing"}:
+            audio_status = "partial"
         elif state in {"recording", "pausing", "paused", "stopping"}:
             audio_status = "off"
         elif state == "complete":
@@ -139,6 +147,7 @@ class Service:
                 live_identity["windowHandle"] if live_identity else None
             ),
             "browserAlive": live_identity is not None,
+            "testSimulateAudioInputLoss": self.test_simulate_audio_input_loss,
         })
         return result
 
@@ -169,7 +178,21 @@ class Service:
                 if not isinstance(flow, str) or not flow:
                     raise ValueError("A recording name is required.")
                 self.prepare_count += 1
-                result = self.recorder.prepare(flow)
+                self.test_simulate_audio_input_loss = False
+                audio_mode = request.get("audioMode", "none")
+                audio_selection = request.get("audioSelection", "none")
+                device_uid = request.get("audioDeviceUID")
+                device_name = request.get("audioDeviceName")
+                audio_device = None
+                if device_uid is not None or device_name is not None:
+                    audio_device = {"uid": device_uid, "name": device_name}
+                result = self.recorder.prepare(
+                    flow,
+                    audio_mode=audio_mode,
+                    audio_selection=audio_selection,
+                    audio_device=audio_device,
+                )
+                self.audio_mode = audio_mode
                 self.queued_flow = None
                 return result
             if command == "activate":
@@ -182,7 +205,7 @@ class Service:
                 return self.recorder.pause()
             if command == "resume":
                 self.resume_count += 1
-                self.microphone_active = True
+                self.microphone_active = self.recorder.status().get("audioMode") == "microphone"
                 return self.recorder.resume()
             if command == "cancel-prepare":
                 self.cancel_prepare_count += 1
@@ -192,6 +215,19 @@ class Service:
                 self.microphone_active = False
                 self.microphone_level = 0.0
                 return self.recorder.stop(request.get("audioSegments", []))
+            if command == "audio-failed":
+                self.stop_count += 1
+                self.microphone_active = False
+                self.microphone_level = 0.0
+                return self.recorder.stop(
+                    request.get("audioSegments", []),
+                    audio_failure="selected audio input stopped producing samples",
+                )
+            if command == "test-simulate-audio-input-loss":
+                if self.recorder.status().get("state") != "recording":
+                    raise ValueError("Audio loss can only be simulated during active capture.")
+                self.test_simulate_audio_input_loss = True
+                return self.status()
             if command == "recover":
                 self.recover_count += 1
                 self.microphone_active = False

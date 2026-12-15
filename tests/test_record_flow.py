@@ -1,6 +1,7 @@
 import json
 from contextlib import redirect_stdout
 from io import StringIO
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -28,6 +29,28 @@ TEST_TEXT = "private typed text do not record d14b"
 
 
 class PrivacyTests(unittest.TestCase):
+    def test_recording_audio_metadata_requires_consistent_concrete_selection(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "recordings"
+            with self.assertRaises(ValueError):
+                create_recording(
+                    "Missing device",
+                    root,
+                    audio_mode="microphone",
+                    audio_selection="system-default",
+                )
+            directory, manifest = create_recording(
+                "Video only",
+                root,
+                audio_mode="none",
+                audio_selection="none",
+            )
+            self.assertEqual(manifest["audioMode"], "none")
+            self.assertIsNone(manifest["audioDevice"])
+            self.assertTrue((directory / "segments").is_dir())
+
     def test_url_query_fragment_and_opaque_path_are_removed(self):
         value = safe_url(
             "https://example.test/account/" + "A" * 45 + "?token=private#section"
@@ -79,6 +102,59 @@ class PrivacyTests(unittest.TestCase):
 
 
 class RecorderServiceTests(unittest.TestCase):
+    def test_prepare_persists_resolved_audio_device_metadata(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as temporary:
+            service = RecorderService(
+                Mock(),
+                Path(temporary) / "recordings",
+                Path(temporary) / "status.json",
+            )
+            service.set_startup("ready")
+            prepared = service.handle({
+                "command": "prepare",
+                "flow": "Named microphone",
+                "audioMode": "microphone",
+                "audioSelection": "device",
+                "audioDeviceUID": "fixture-uid",
+                "audioDeviceName": "Fixture Input",
+            })
+            self.assertEqual(prepared["audioMode"], "microphone")
+            self.assertEqual(prepared["audioSelection"], "device")
+            directory = Path(prepared["outputDirectory"])
+            manifest = json.loads((directory / "manifest.json").read_text())
+            self.assertEqual(
+                manifest["audioDevice"],
+                {"uid": "fixture-uid", "name": "Fixture Input"},
+            )
+            service.handle({"command": "cancel-prepare"})
+
+    def test_video_only_resume_does_not_report_microphone_activity(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as temporary:
+            service = RecorderService(
+                Mock(),
+                Path(temporary) / "recordings",
+                Path(temporary) / "status.json",
+            )
+            service.set_startup("ready")
+            service.handle({
+                "command": "prepare",
+                "flow": "Video only",
+                "audioMode": "none",
+                "audioSelection": "none",
+            })
+            service.recorder.resume = Mock(
+                return_value={"state": "recording", "audioMode": "none"}
+            )
+            response = service.handle({"command": "resume"})
+            self.assertFalse(service._microphone_active)
+            self.assertEqual(response["audioMode"], "none")
+            service.recorder._state = "prepared"
+            service.handle({"command": "cancel-prepare"})
+
     def test_ready_status_does_not_substitute_for_live_ea_access(self):
         import tempfile
 
@@ -501,7 +577,80 @@ class BrowserCaptureEndToEndTests(unittest.TestCase):
         self.assertNotEqual(first_dir, second_dir)
         self.assertTrue((first_dir / "browser.mp4").is_file())
         self.assertTrue((second_dir / "browser.mp4").is_file())
-        self.assertEqual(first_report["audioSource"], "not-implemented")
+        self.assertEqual(first_report["audioSource"], "none")
+        self.assertEqual(first_report["audioMode"], "none")
+        self.assertEqual(first_report["audioSelection"], "none")
+        self.assertFalse((first_dir / "commentary.wav").exists())
+        self.assertEqual(json.loads((first_dir / "manifest.json").read_text())["audioDevice"], None)
+
+        legacy_dir = self.root / "legacy-video-only"
+        shutil.copytree(first_dir, legacy_dir)
+        legacy_manifest_path = legacy_dir / "manifest.json"
+        legacy_manifest = json.loads(legacy_manifest_path.read_text())
+        legacy_manifest.pop("audioMode")
+        legacy_manifest.pop("audioSelection")
+        legacy_manifest.pop("audioDevice")
+        legacy_manifest["audioSource"] = "not-implemented"
+        legacy_manifest_path.write_text(json.dumps(legacy_manifest, indent=2) + "\n")
+        os.chmod(legacy_manifest_path, 0o600)
+        self.assertTrue(verify_recording(legacy_dir)["valid"])
+
+        audio_required_dir = self.root / "audio-required"
+        shutil.copytree(first_dir, audio_required_dir)
+        audio_required_path = audio_required_dir / "manifest.json"
+        audio_required = json.loads(audio_required_path.read_text())
+        audio_required["audioMode"] = "microphone"
+        audio_required["audioSelection"] = "system-default"
+        audio_required["audioDevice"] = {"uid": "fixture-device", "name": "Fixture microphone"}
+        audio_required["audioSource"] = "not-implemented"
+        audio_required_path.write_text(json.dumps(audio_required, indent=2) + "\n")
+        os.chmod(audio_required_path, 0o600)
+        with self.assertRaisesRegex(
+            ValidationError,
+            "audio-enabled recording cannot pass without microphone audio",
+        ):
+            verify_recording(audio_required_dir)
+
+    def test_audio_enabled_recording_without_audio_never_finalizes_video_only(self):
+        started = self.recorder.start(
+            "Missing microphone test",
+            audio_mode="microphone",
+            audio_selection="system-default",
+            audio_device={"uid": "fixture-device", "name": "Fixture microphone"},
+        )
+        directory = Path(started["outputDirectory"])
+        self._wait_for(lambda: self.recorder.status()["videoFrames"] >= 3)
+        with self.assertRaisesRegex(
+            BrowserCaptureError,
+            "Microphone audio is missing from an audio-enabled recording",
+        ):
+            self.recorder.stop([])
+        status = self.recorder.status()
+        self.assertEqual(status["state"], "failed")
+        manifest = json.loads((directory / "manifest.json").read_text())
+        self.assertEqual(manifest["status"], "incomplete")
+        self.assertEqual(manifest["audioMode"], "microphone")
+        self.assertEqual(manifest["audioSource"], "missing")
+
+    def test_audio_input_loss_preserves_video_as_partial_not_complete(self):
+        started = self.recorder.start(
+            "Audio input loss",
+            audio_mode="microphone",
+            audio_selection="device",
+            audio_device={"uid": "fixture-device", "name": "Fixture microphone"},
+        )
+        directory = Path(started["outputDirectory"])
+        self._wait_for(lambda: self.recorder.status()["videoFrames"] >= 3)
+        partial = self.recorder.stop(
+            [],
+            audio_failure="selected audio input stopped producing samples",
+        )
+        manifest = json.loads((directory / "manifest.json").read_text())
+        self.assertEqual(partial["state"], "recovered")
+        self.assertEqual(manifest["status"], "incomplete")
+        self.assertEqual(manifest["audioSource"], "microphone-partial")
+        self.assertTrue((directory / "browser.mp4").is_file())
+        self.assertFalse((directory / "commentary.wav").exists())
 
     def test_invalid_transition_does_not_create_or_overwrite_flow(self):
         with self.assertRaises(BrowserCaptureError):
@@ -569,7 +718,12 @@ class BrowserCaptureEndToEndTests(unittest.TestCase):
         self.assertNotIn("paused-only", second_actions)
 
     def test_browser_closure_keeps_recoverable_partial_files(self):
-        started = self.recorder.start("Browser closes")
+        started = self.recorder.start(
+            "Browser closes",
+            audio_mode="microphone",
+            audio_selection="system-default",
+            audio_device={"uid": "fixture-device", "name": "Fixture microphone"},
+        )
         directory = Path(started["outputDirectory"])
         self._wait_for(lambda: self.recorder.status()["videoFrames"] >= 3)
         self.driver.quit()

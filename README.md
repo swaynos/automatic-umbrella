@@ -39,7 +39,7 @@ To test an existing session without ever entering credentials:
 .venv/bin/python src/login.py --cookies-only --verify-session
 ```
 
-### Record a narrated browser flow
+### Record a browser flow
 
 Use the project skill to start or reuse the dedicated, visible Chrome session
 and show one native macOS **Record Flow** app. It never runs SBCs or opens
@@ -55,8 +55,24 @@ This command does not start capture. If EA needs manual verification, complete
 it in the visible browser and run the command again. Then right-click the
 Record Flow Dock icon and choose **New Recording**. Without `--flow`, a
 timestamped name is generated; an explicit `--flow` name is used on the next
-Dock start. The microphone permission request appears only after **New
-Recording** is chosen.
+Dock start.
+
+Before starting, choose **Audio Input** from the Dock menu:
+
+- **None — video only** records the browser viewport, actions, and structure
+  snapshots without requesting microphone permission, activating an input, or
+  creating audio files.
+- **System Default** (the initial selection) resolves macOS's current default
+  input once when each recording starts.
+- Named input devices select that specific microphone.
+
+The selection is remembered for this macOS user. A selected device that is
+missing stays visibly unavailable; Record Flow never silently switches to a
+different input. Audio selection is disabled from Start through Stop, including
+while paused. A selected input is held constant across Pause/Resume. Choose
+another input after stopping. Microphone permission is requested only when an
+audio-enabled recording starts; video-only capture does not activate audio
+hardware.
 
 During a recording, one monochrome circular stop icon appears in the menu bar.
 The cleaned black template uses macOS's adaptive label color, so it appears dark
@@ -68,10 +84,12 @@ persistent control panel. Keep the app in the Dock with **Options → Keep in
 Dock** if desired.
 
 The recorder saves separate named flows under the ignored `recordings/`
-directory. Each flow includes `browser.mp4`, `commentary.wav`,
-`actions.jsonl`, sanitized structure snapshots, and a manifest. Files are
-created with owner-only permissions. To check session status or validate a
-recording:
+directory. Every flow includes `browser.mp4`, `actions.jsonl`, sanitized
+structure snapshots, and a manifest. Microphone recordings also include
+`commentary.wav`; intentional video-only recordings contain no audio files.
+The manifest records the requested mode, selection, and resolved input device.
+Files are created with owner-only permissions. To check session status or
+validate a recording:
 
 ```bash
 .venv/bin/python src/record_flow.py status
@@ -79,7 +97,9 @@ recording:
 ```
 
 Capture is limited to the dedicated Chrome **page viewport**. It does not
-record the desktop, browser toolbar, or system audio. Structured logs omit
+record the desktop, browser toolbar, or system audio. If the selected input
+stops producing samples during a recording, Record Flow stops and preserves the
+available output as partial rather than switching devices. Structured logs omit
 typed input values, URL query strings, and fragments. The video can show visible
 page content, so pause before entering sensitive information. The first
 release reports embedded frames that it cannot inspect. The authenticated

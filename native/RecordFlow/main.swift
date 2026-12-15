@@ -1,11 +1,14 @@
 import AVFoundation
 import AppKit
+import AudioToolbox
+import CoreAudio
 import Darwin
 import Foundation
 
 private enum RecorderError: Error, LocalizedError {
     case microphoneDenied
     case noInput
+    case inputUnavailable
     case invalidSocket
     case invalidResponse
 
@@ -15,6 +18,8 @@ private enum RecorderError: Error, LocalizedError {
             return "Microphone access is off. Allow it in System Settings, then try again."
         case .noInput:
             return "No microphone input is available."
+        case .inputUnavailable:
+            return "The selected audio input is unavailable. Choose another input or None — video only."
         case .invalidSocket:
             return "The local recorder service is not available."
         case .invalidResponse:
@@ -30,6 +35,173 @@ private struct AudioSegmentReport: Encodable {
     let sampleRate: Double
     let channels: UInt32
     let frames: Int64
+}
+
+private struct AudioInputDevice: Equatable {
+    let id: AudioDeviceID
+    let uid: String
+    let name: String
+}
+
+private enum AudioInputSelection: Equatable {
+    case none
+    case systemDefault
+    case device(uid: String, name: String)
+
+    static let defaultsKey = "recordFlow.audioInputSelection"
+    static let deviceUIDKey = "recordFlow.audioInputDeviceUID"
+    static let deviceNameKey = "recordFlow.audioInputDeviceName"
+
+    static func load(from defaults: UserDefaults = .standard) -> AudioInputSelection {
+        switch defaults.string(forKey: defaultsKey) {
+        case "none":
+            return .none
+        case "device":
+            guard let uid = defaults.string(forKey: deviceUIDKey), !uid.isEmpty else {
+                return .systemDefault
+            }
+            return .device(
+                uid: uid,
+                name: defaults.string(forKey: deviceNameKey) ?? "Selected microphone"
+            )
+        default:
+            return .systemDefault
+        }
+    }
+
+    var storageValue: String {
+        switch self {
+        case .none: return "none"
+        case .systemDefault: return "system-default"
+        case .device: return "device"
+        }
+    }
+
+    var deviceUID: String? {
+        if case let .device(uid, _) = self { return uid }
+        return nil
+    }
+
+    var savedDeviceName: String? {
+        if case let .device(_, name) = self { return name }
+        return nil
+    }
+}
+
+private enum AudioInputCatalog {
+    static func inputDevices() -> [AudioInputDevice] {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size
+        ) == noErr, size >= UInt32(MemoryLayout<AudioDeviceID>.size) else {
+            return []
+        }
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var ids = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &ids
+        ) == noErr else {
+            return []
+        }
+        return ids.compactMap { id in
+            guard hasInputChannels(id),
+                  let uid = stringProperty(id, selector: kAudioDevicePropertyDeviceUID),
+                  let name = stringProperty(id, selector: kAudioObjectPropertyName) else {
+                return nil
+            }
+            return AudioInputDevice(id: id, uid: uid, name: name)
+        }.sorted {
+            let order = $0.name.localizedCaseInsensitiveCompare($1.name)
+            return order == .orderedSame ? $0.uid < $1.uid : order == .orderedAscending
+        }
+    }
+
+    static func resolve(_ selection: AudioInputSelection) throws -> AudioInputDevice? {
+        switch selection {
+        case .none:
+            return nil
+        case .systemDefault:
+            guard let id = defaultInputID(),
+                  let device = inputDevices().first(where: { $0.id == id }) else {
+                throw RecorderError.noInput
+            }
+            return device
+        case let .device(uid, _):
+            guard let device = inputDevices().first(where: { $0.uid == uid }) else {
+                throw RecorderError.inputUnavailable
+            }
+            return device
+        }
+    }
+
+    static func currentDeviceID(uid: String) -> AudioDeviceID? {
+        inputDevices().first(where: { $0.uid == uid })?.id
+    }
+
+    private static func defaultInputID() -> AudioDeviceID? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var id: AudioDeviceID = kAudioObjectUnknown
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &id
+        ) == noErr, id != kAudioObjectUnknown else {
+            return nil
+        }
+        return id
+    }
+
+    private static func stringProperty(
+        _ object: AudioObjectID,
+        selector: AudioObjectPropertySelector
+    ) -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(
+            object, &address, 0, nil, &size, &value
+        ) == noErr, let value else {
+            return nil
+        }
+        let result = value.takeUnretainedValue() as String
+        return result.isEmpty ? nil : result
+    }
+
+    private static func hasInputChannels(_ id: AudioDeviceID) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr,
+              size >= UInt32(MemoryLayout<AudioBufferList>.size) else {
+            return false
+        }
+        let storage = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(size),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { storage.deallocate() }
+        let buffers = storage.bindMemory(to: AudioBufferList.self, capacity: 1)
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, buffers) == noErr else {
+            return false
+        }
+        return UnsafeMutableAudioBufferListPointer(buffers)
+            .contains(where: { $0.mNumberChannels > 0 })
+    }
 }
 
 private final class MicrophoneRecorder {
@@ -66,7 +238,11 @@ private final class MicrophoneRecorder {
               let lastBufferUptime,
               ProcessInfo.processInfo.systemUptime - lastBufferUptime < 1 else { return false }
         let format = engine.inputNode.outputFormat(forBus: 0)
-        return format.sampleRate > 0 && format.channelCount > 0 && !callbackError
+        return format.sampleRate == sampleRate
+            && format.channelCount == channelCount
+            && format.sampleRate > 0
+            && format.channelCount > 0
+            && !callbackError
     }
 
     var hasWriteError: Bool {
@@ -95,14 +271,29 @@ private final class MicrophoneRecorder {
         }
     }
 
-    func start(path: URL) async throws {
+    func start(path: URL, deviceID: AudioDeviceID) async throws {
         try await authorize()
-        try startAuthorized(path: path)
+        try startAuthorized(path: path, deviceID: deviceID)
     }
 
-    private func startAuthorized(path: URL) throws {
+    private func startAuthorized(path: URL, deviceID: AudioDeviceID) throws {
         let audioEngine = AVAudioEngine()
         let input = audioEngine.inputNode
+        guard let audioUnit = input.audioUnit else {
+            throw RecorderError.noInput
+        }
+        var selectedDeviceID = deviceID
+        let deviceStatus = AudioUnitSetProperty(
+            audioUnit,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &selectedDeviceID,
+            UInt32(MemoryLayout<AudioDeviceID>.size)
+        )
+        guard deviceStatus == noErr else {
+            throw RecorderError.inputUnavailable
+        }
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw RecorderError.noInput
@@ -455,6 +646,10 @@ private final class RecorderApp: NSObject, NSApplicationDelegate {
     private var serviceState = "unknown"
     private var queuedFlow: String?
     private var currentFlow: String?
+    private var audioInputSelection = AudioInputSelection.systemDefault
+    private var resolvedAudioInput: AudioInputDevice?
+    private var recordingAudioMode = "microphone"
+    private var audioFailureReported = false
     private var lastResult: String?
     private var lastResultPath: URL?
     private var lastError: String?
@@ -468,10 +663,24 @@ private final class RecorderApp: NSObject, NSApplicationDelegate {
     private var stopRequested = false
     private var lastServiceResponse = Date()
     private var recordingStartedUptime = ProcessInfo.processInfo.systemUptime
+    private var audioPreferences: UserDefaults {
+        if CommandLine.arguments.contains("--test-isolated-audio-preferences"),
+           let suite = UserDefaults(suiteName: "com.automaticumbrella.recordflow.ui-test") {
+            return suite
+        }
+        return .standard
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        audioInputSelection = AudioInputSelection.load(from: audioPreferences)
         let arguments = CommandLine.arguments
+        if arguments.contains("--test-force-missing-audio-device") {
+            audioInputSelection = .device(
+                uid: "record-flow-test-missing-device",
+                name: "Fixture Missing Input"
+            )
+        }
         let argumentSocket: String? = {
             guard let index = arguments.firstIndex(of: "--socket"),
                   arguments.indices.contains(index + 1) else { return nil }
@@ -521,6 +730,48 @@ private final class RecorderApp: NSObject, NSApplicationDelegate {
             menu.addItem(error)
         }
 
+        let audioInput = NSMenuItem(title: "Audio Input", action: nil, keyEquivalent: "")
+        audioInput.isEnabled = !isSessionActive && !requestInFlight
+        let audioMenu = NSMenu()
+        addAudioSelection(
+            title: "None — video only",
+            selection: .none,
+            to: audioMenu,
+            enabled: audioInput.isEnabled
+        )
+        addAudioSelection(
+            title: "System Default",
+            selection: .systemDefault,
+            to: audioMenu,
+            enabled: audioInput.isEnabled
+        )
+        let devices = AudioInputCatalog.inputDevices()
+        let duplicateNames = Dictionary(grouping: devices, by: \.name)
+        for device in devices {
+            let title = (duplicateNames[device.name]?.count ?? 0) > 1
+                ? "\(device.name) — \(device.uid.suffix(6))"
+                : device.name
+            addAudioSelection(
+                title: title,
+                selection: .device(uid: device.uid, name: device.name),
+                to: audioMenu,
+                enabled: audioInput.isEnabled
+            )
+        }
+        if case let .device(uid, name) = audioInputSelection,
+           !devices.contains(where: { $0.uid == uid }) {
+            let unavailable = NSMenuItem(
+                title: "\(name) (Unavailable)",
+                action: nil,
+                keyEquivalent: ""
+            )
+            unavailable.state = .on
+            unavailable.isEnabled = false
+            audioMenu.addItem(unavailable)
+        }
+        audioInput.submenu = audioMenu
+        menu.addItem(audioInput)
+
         menu.addItem(.separator())
         let newRecording = NSMenuItem(
             title: queuedFlow.map { "New Recording — \($0)" } ?? "New Recording",
@@ -558,6 +809,42 @@ private final class RecorderApp: NSObject, NSApplicationDelegate {
             !isSessionActive
         menu.addItem(close)
         return menu
+    }
+
+    private func addAudioSelection(
+        title: String,
+        selection: AudioInputSelection,
+        to menu: NSMenu,
+        enabled: Bool
+    ) {
+        let item = NSMenuItem(
+            title: title,
+            action: #selector(selectAudioInput(_:)),
+            keyEquivalent: ""
+        )
+        item.target = self
+        item.representedObject = selection
+        item.isEnabled = enabled
+        item.state = audioInputSelection == selection ? .on : .off
+        menu.addItem(item)
+    }
+
+    @objc private func selectAudioInput(_ sender: NSMenuItem) {
+        guard !isSessionActive, !requestInFlight,
+              let selection = sender.representedObject as? AudioInputSelection else {
+            return
+        }
+        audioInputSelection = selection
+        let defaults = audioPreferences
+        defaults.set(selection.storageValue, forKey: AudioInputSelection.defaultsKey)
+        if case let .device(uid, name) = selection {
+            defaults.set(uid, forKey: AudioInputSelection.deviceUIDKey)
+            defaults.set(name, forKey: AudioInputSelection.deviceNameKey)
+        } else {
+            defaults.removeObject(forKey: AudioInputSelection.deviceUIDKey)
+            defaults.removeObject(forKey: AudioInputSelection.deviceNameKey)
+        }
+        refreshDockTile()
     }
 
     func applicationShouldHandleReopen(
@@ -654,13 +941,29 @@ private final class RecorderApp: NSObject, NSApplicationDelegate {
         lastError = nil
         recoveryStarted = false
         stopRequested = false
+        audioFailureReported = false
+        resolvedAudioInput = nil
+        let selectedAudioInput = audioInputSelection
+        recordingAudioMode = selectedAudioInput == .none ? "none" : "microphone"
         state = "STARTING"
         NSApp.dockTile.badgeLabel = nil
         refreshDockTile()
 
         runBackground {
             do {
-                let prepared = try self.client.request("prepare", values: ["flow": flow])
+                let resolved = try AudioInputCatalog.resolve(selectedAudioInput)
+                var prepareValues: [String: Any] = [
+                    "flow": flow,
+                    "audioMode": resolved == nil ? "none" : "microphone",
+                    "audioSelection": resolved == nil
+                        ? "none"
+                        : selectedAudioInput.storageValue,
+                ]
+                if let resolved {
+                    prepareValues["audioDeviceUID"] = resolved.uid
+                    prepareValues["audioDeviceName"] = resolved.name
+                }
+                let prepared = try self.client.request("prepare", values: prepareValues)
                 guard let directory = prepared["outputDirectory"] as? String else {
                     throw RecorderError.invalidResponse
                 }
@@ -668,15 +971,23 @@ private final class RecorderApp: NSObject, NSApplicationDelegate {
                 await MainActor.run {
                     self.outputDirectory = URL(fileURLWithPath: directory)
                     self.activeAudio = []
+                    self.resolvedAudioInput = resolved
                     self.serviceState = "prepared"
                     self.refreshDockTile()
                 }
-                let audioPath = URL(fileURLWithPath: directory)
-                    .appendingPathComponent("segments")
-                    .appendingPathComponent(String(format: "audio-%03d.wav", index))
-                try await self.microphone.start(path: audioPath)
+                if resolved != nil {
+                    let audioPath = URL(fileURLWithPath: directory)
+                        .appendingPathComponent("segments")
+                        .appendingPathComponent(String(format: "audio-%03d.wav", index))
+                    guard let deviceID = resolved?.id else {
+                        throw RecorderError.inputUnavailable
+                    }
+                    try await self.microphone.start(path: audioPath, deviceID: deviceID)
+                }
                 _ = try self.client.request("activate")
-                try self.microphone.beginRecording()
+                if resolved != nil {
+                    try self.microphone.beginRecording()
+                }
                 let started = ProcessInfo.processInfo.systemUptime
                 await MainActor.run {
                     self.recordingStartedUptime = started
@@ -761,6 +1072,8 @@ private final class RecorderApp: NSObject, NSApplicationDelegate {
 
     @objc private func resumeRecording() {
         guard !requestInFlight, state == "PAUSED" else { return }
+        let resumeAudioMode = recordingAudioMode
+        let resumeAudioInput = resolvedAudioInput
         state = "RESUMING"
         refreshDockTile()
         runBackground {
@@ -770,12 +1083,20 @@ private final class RecorderApp: NSObject, NSApplicationDelegate {
                     throw RecorderError.invalidResponse
                 }
                 let index = status["nextSegmentIndex"] as? Int ?? 0
-                let audioPath = URL(fileURLWithPath: directory)
-                    .appendingPathComponent("segments")
-                    .appendingPathComponent(String(format: "audio-%03d.wav", index))
-                try await self.microphone.start(path: audioPath)
+                if resumeAudioMode == "microphone" {
+                    guard let resumeAudioInput,
+                          let deviceID = AudioInputCatalog.currentDeviceID(uid: resumeAudioInput.uid) else {
+                        throw RecorderError.inputUnavailable
+                    }
+                    let audioPath = URL(fileURLWithPath: directory)
+                        .appendingPathComponent("segments")
+                        .appendingPathComponent(String(format: "audio-%03d.wav", index))
+                    try await self.microphone.start(path: audioPath, deviceID: deviceID)
+                }
                 _ = try self.client.request("resume")
-                try self.microphone.beginRecording()
+                if resumeAudioMode == "microphone" {
+                    try self.microphone.beginRecording()
+                }
                 await MainActor.run {
                     self.recordingStartedUptime = ProcessInfo.processInfo.systemUptime
                     self.serviceState = "recording"
@@ -800,7 +1121,7 @@ private final class RecorderApp: NSObject, NSApplicationDelegate {
                 await MainActor.run {
                     self.serviceState = status?["state"] as? String ?? self.serviceState
                     self.lastError = error.localizedDescription
-                    self.state = "ERROR"
+                    self.state = self.serviceState == "paused" ? "PAUSED" : "ERROR"
                     self.refreshDockTile()
                 }
             }
@@ -884,6 +1205,16 @@ private final class RecorderApp: NSObject, NSApplicationDelegate {
         statusPollInFlight = true
         let microphoneActive = microphone.isCapturing
         let microphoneLevel = Double(microphone.level)
+        if recordingAudioMode == "microphone",
+           state == "RECORDING",
+           !microphoneActive,
+           ProcessInfo.processInfo.systemUptime - recordingStartedUptime > 2,
+           !audioFailureReported {
+            audioFailureReported = true
+            statusPollInFlight = false
+            failAudioCapture()
+            return
+        }
         let recorderClient = client!
         let initialCheck = !initialStatusChecked
         Task.detached {
@@ -899,6 +1230,16 @@ private final class RecorderApp: NSObject, NSApplicationDelegate {
                 if let status {
                     self.lastServiceResponse = Date()
                     if initialCheck { self.initialStatusChecked = true }
+                    if CommandLine.arguments.contains("--test-enable-audio-failure-injection"),
+                       status["testSimulateAudioInputLoss"] as? Bool == true,
+                       self.recordingAudioMode == "microphone",
+                       self.state == "RECORDING",
+                       !self.audioFailureReported {
+                        self.audioFailureReported = true
+                        self.statusPollInFlight = false
+                        self.failAudioCapture()
+                        return
+                    }
                     let previousServiceState = self.serviceState
                     self.serviceState = status["state"] as? String ?? "unknown"
                     if let directory = status["outputDirectory"] as? String,
@@ -990,6 +1331,43 @@ private final class RecorderApp: NSObject, NSApplicationDelegate {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    private func failAudioCapture() {
+        guard !requestInFlight, state == "RECORDING" else { return }
+        if let report = microphone.stop() { activeAudio.append(report) }
+        state = "SAVING"
+        lastError = "The selected audio input stopped. Saving available output as partial."
+        refreshDockTile()
+        let segments = (try? Self.encode(activeAudio)) ?? []
+        runBackground {
+            do {
+                let current = try self.client.request("status")
+                let response: [String: Any]
+                if current["state"] as? String == "failed" {
+                    response = try self.client.request(
+                        "recover",
+                        values: ["audioSegments": segments]
+                    )
+                } else {
+                    response = try self.client.request(
+                        "audio-failed",
+                        values: ["audioSegments": segments]
+                    )
+                }
+                await MainActor.run {
+                    self.finishResult(response)
+                    self.lastError = "The selected audio input stopped. Available output was saved as partial."
+                    self.refreshDockTile()
+                }
+            } catch {
+                await MainActor.run {
+                    self.finishUnknownResult(
+                        "The selected audio input stopped; browser output may be partial."
+                    )
                 }
             }
         }

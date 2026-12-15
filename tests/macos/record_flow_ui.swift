@@ -452,6 +452,19 @@ private func postLeftClick(at point: CGPoint) throws {
     )
 }
 
+private func postEscapeKey() throws {
+    guard CGPreflightPostEventAccess() else {
+        throw UIError("macOS did not authorize a real keyboard event for this test.")
+    }
+    let source = CGEventSource(stateID: .hidSystemState)
+    guard let down = CGEvent(keyboardEventSource: source, virtualKey: 53, keyDown: true),
+          let up = CGEvent(keyboardEventSource: source, virtualKey: 53, keyDown: false) else {
+        throw UIError("macOS could not create an Escape key event.")
+    }
+    down.post(tap: .cghidEventTap)
+    up.post(tap: .cghidEventTap)
+}
+
 private func postRightClick(at point: CGPoint) throws {
     guard CGPreflightPostEventAccess() else {
         throw UIError("macOS did not authorize a real mouse click for this test.")
@@ -570,7 +583,10 @@ private func scanDockMenu(
 private func isDockContextMenu(_ observation: DockMenuObservation) -> Bool {
     let titles = Set(menuRows(observation.elements).map { $0["title"] as? String ?? "" })
     return titles.contains("Quit") && titles.contains("Hide") &&
-        titles.contains("Show All Windows")
+        titles.contains("Show All Windows") &&
+        titles.contains("Audio Input") &&
+        titles.contains(where: { $0.hasPrefix("Record Flow —") }) &&
+        titles.contains(where: { $0.hasPrefix("New Recording") })
 }
 
 private func showDockMenu(
@@ -581,33 +597,26 @@ private func showDockMenu(
     guard let iconFrame = frame(item) else {
         throw UIError("The Record Flow Dock icon has no accessible screen bounds.")
     }
-    let visible = scanDockMenu(iconFrame: iconFrame)
-    if isDockContextMenu(visible) {
-        if let targetTitle,
-           !visible.elements.contains(where: {
-               stringValue($0, kAXTitleAttribute as String) == targetTitle
-           }) {
-            throw UIError("The visible Dock menu has no item titled “\(targetTitle)”.")
+    var lastObservation = scanDockMenu(iconFrame: iconFrame)
+    for _ in 0 ..< 4 {
+        if isDockContextMenu(lastObservation) {
+            if let targetTitle,
+               !lastObservation.elements.contains(where: {
+                   stringValue($0, kAXTitleAttribute as String) == targetTitle
+               }) {
+                throw UIError("The visible Dock menu has no item titled “\(targetTitle)”.")
+            }
+            return lastObservation
         }
-        return visible
-    }
 
-    try postRightClick(at: CGPoint(x: iconFrame.midX, y: iconFrame.midY))
-    let opened = waitForDockContextMenu(iconFrame: iconFrame)
-    guard isDockContextMenu(opened) else {
-        let titles = menuRows(opened.elements).compactMap { $0["title"] as? String }
-        throw UIError(
-            "The physical Dock right-click did not expose Record Flow’s contextual menu "
-                + "(visible rows: \(titles))."
-        )
+        try postRightClick(at: CGPoint(x: iconFrame.midX, y: iconFrame.midY))
+        lastObservation = waitForDockContextMenu(iconFrame: iconFrame)
     }
-    if let targetTitle,
-       !opened.elements.contains(where: {
-           stringValue($0, kAXTitleAttribute as String) == targetTitle
-       }) {
-        throw UIError("The visible Dock menu has no item titled “\(targetTitle)”.")
-    }
-    return opened
+    let titles = menuRows(lastObservation.elements).compactMap { $0["title"] as? String }
+    throw UIError(
+        "The physical Dock right-click did not expose Record Flow’s contextual menu "
+            + "(visible rows: \(titles))."
+    )
 }
 
 private func combinedFrame<S: Sequence>(_ frames: S) -> CGRect? where S.Element == CGRect {
@@ -623,11 +632,48 @@ private func menuRows(_ elements: [AXUIElement]) -> [[String: Any]] {
         }
         let title = stringValue(element, kAXTitleAttribute as String)
         guard !title.isEmpty else { return nil }
-        return [
+        var row: [String: Any] = [
             "title": title,
             "enabled": boolValue(element, kAXEnabledAttribute as String),
+            "selected": !stringValue(element, kAXMenuItemMarkCharAttribute as String).isEmpty,
         ]
+        let nestedElements = descendants(of: children(element), maximumDepth: 5)
+        let submenuItems = nestedElements.filter {
+            stringValue($0, kAXRoleAttribute as String) == (kAXMenuItemRole as String)
+        }
+        if !submenuItems.isEmpty {
+            row["submenu"] = menuRows(submenuItems)
+        }
+        return row
     }
+}
+
+private func selectDockSubmenuItem(
+    parentTitle: String,
+    itemTitle: String,
+    in app: NSRunningApplication
+) throws -> [String: Any] {
+    let observation = try showDockMenu(for: app, targetTitle: parentTitle)
+    guard let parent = observation.elements.first(where: {
+        stringValue($0, kAXRoleAttribute as String) == (kAXMenuItemRole as String) &&
+            stringValue($0, kAXTitleAttribute as String) == parentTitle
+    }) else {
+        throw UIError("The Dock menu has no submenu titled “\(parentTitle)”.")
+    }
+    let nested = descendants(of: children(parent), maximumDepth: 7)
+    guard let item = nested.first(where: {
+        stringValue($0, kAXRoleAttribute as String) == (kAXMenuItemRole as String) &&
+            stringValue($0, kAXTitleAttribute as String) == itemTitle
+    }) else {
+        throw UIError("The “\(parentTitle)” submenu has no item titled “\(itemTitle)”.")
+    }
+    guard boolValue(item, kAXEnabledAttribute as String) else {
+        throw UIError("The Dock submenu item “\(itemTitle)” is disabled.")
+    }
+    guard AXUIElementPerformAction(item, kAXPressAction as CFString) == .success else {
+        throw UIError("macOS did not activate the Dock submenu item “\(itemTitle)”.")
+    }
+    return ["clicked": itemTitle, "parent": parentTitle]
 }
 
 private func pressDockItem(
@@ -985,6 +1031,9 @@ private struct RecordFlowUI {
                     throw UIError("Expected a path for the Dock menu screenshot.")
                 }
                 emit(try await captureDockMenu(to: arguments[1]))
+            case "dismiss-dock-menu":
+                try postEscapeKey()
+                emit(["dismissed": true])
             case "click-dock":
                 guard arguments.count >= 2 else {
                     throw UIError("Expected the exact visible Dock menu title.")
@@ -993,6 +1042,16 @@ private struct RecordFlowUI {
                 var result = try pressDockItem(arguments[1], in: app)
                 result["app"] = app.localizedName ?? "Record Flow"
                 emit(result)
+            case "select-audio-input":
+                guard arguments.count >= 2 else {
+                    throw UIError("Expected the exact visible Audio Input submenu item.")
+                }
+                let app = try visibleBundle("com.automaticumbrella.recordflow")
+                emit(try selectDockSubmenuItem(
+                    parentTitle: "Audio Input",
+                    itemTitle: arguments[1],
+                    in: app
+                ))
             case "stop-button":
                 if let button = stopButton() {
                     emit([

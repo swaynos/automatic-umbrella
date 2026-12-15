@@ -94,13 +94,29 @@ class BrowserRecorder:
                     self._manifest.get("audioSource", "not-started")
                     if self._manifest else "not-started"
                 ),
+                "audioMode": (
+                    self._manifest.get("audioMode", "none")
+                    if self._manifest else "none"
+                ),
+                "audioSelection": (
+                    self._manifest.get("audioSelection", "none")
+                    if self._manifest else "none"
+                ),
+                "audioDevice": self._manifest.get("audioDevice") if self._manifest else None,
                 "nextSegmentIndex": self._segment_number,
             }
             if self._error:
                 result["error"] = self._error
             return result
 
-    def prepare(self, flow_name: str) -> dict:
+    def prepare(
+        self,
+        flow_name: str,
+        *,
+        audio_mode: str = "none",
+        audio_selection: str = "none",
+        audio_device: dict | None = None,
+    ) -> dict:
         with self._lock:
             if self._state == "recording":
                 raise BrowserCaptureError("A flow is already recording.")
@@ -110,7 +126,11 @@ class BrowserRecorder:
                 raise BrowserCaptureError("The recorder is not ready.")
             try:
                 self._current_directory, self._manifest = create_recording(
-                    flow_name, self.recording_root
+                    flow_name,
+                    self.recording_root,
+                    audio_mode=audio_mode,
+                    audio_selection=audio_selection,
+                    audio_device=audio_device,
                 )
             except ValueError as error:
                 raise BrowserCaptureError(str(error)) from error
@@ -152,8 +172,20 @@ class BrowserRecorder:
             result["segmentIndex"] = 0
             return result
 
-    def start(self, flow_name: str) -> dict:
-        self.prepare(flow_name)
+    def start(
+        self,
+        flow_name: str,
+        *,
+        audio_mode: str = "none",
+        audio_selection: str = "none",
+        audio_device: dict | None = None,
+    ) -> dict:
+        self.prepare(
+            flow_name,
+            audio_mode=audio_mode,
+            audio_selection=audio_selection,
+            audio_device=audio_device,
+        )
         return self.activate()
 
     def cancel_prepared(self) -> dict:
@@ -238,7 +270,12 @@ class BrowserRecorder:
             result["segmentIndex"] = self._segment_number - 1
             return result
 
-    def stop(self, audio_segments: list[dict] | None = None) -> dict:
+    def stop(
+        self,
+        audio_segments: list[dict] | None = None,
+        *,
+        audio_failure: str | None = None,
+    ) -> dict:
         with self._condition:
             if self._state not in {"recording", "paused"}:
                 raise BrowserCaptureError("There is no active recording to stop.")
@@ -261,7 +298,7 @@ class BrowserRecorder:
             if self._state == "failed":
                 raise BrowserCaptureError(self._error or "Capture failed.")
         try:
-            self._finalize(audio_segments or [])
+            self._finalize(audio_segments or [], audio_failure=audio_failure)
         except BrowserCaptureError as error:
             self._fail(str(error))
             raise
@@ -269,7 +306,11 @@ class BrowserRecorder:
             self._fail(f"Recording could not be finalized ({type(error).__name__}).")
             raise BrowserCaptureError(self._error or "Recording could not be finalized.") from error
         with self._lock:
-            self._state = "complete"
+            self._state = (
+                "complete"
+                if self._manifest and self._manifest.get("status") in {"complete", "video-only"}
+                else "recovered"
+            )
             return self.status()
 
     def close(self) -> None:
@@ -366,9 +407,18 @@ class BrowserRecorder:
 
             now_wall_ns = time.time_ns()
             now_monotonic_ns = time.monotonic_ns()
+            if self._manifest.get("audioMode") == "none" and clean_segments:
+                raise BrowserCaptureError(
+                    "Audio segments cannot be recovered for a video-only recording."
+                )
             self._manifest["segments"] = clean_video_segments
             self._manifest["audioSegments"] = clean_segments
-            self._manifest["audioSource"] = "microphone" if clean_segments else "not-started"
+            if self._manifest.get("audioMode") == "none":
+                self._manifest["audioSource"] = "none"
+            else:
+                self._manifest["audioSource"] = (
+                    "microphone-partial" if clean_segments else "missing"
+                )
             self._manifest["counts"] = {
                 "actions": self._events,
                 "snapshots": self._snapshots,
@@ -752,12 +802,19 @@ class BrowserRecorder:
         write_json(path, snapshot)
         self._snapshots += 1
 
-    def _finalize(self, audio_segments: list[dict]) -> None:
+    def _finalize(
+        self,
+        audio_segments: list[dict],
+        *,
+        audio_failure: str | None = None,
+    ) -> None:
         if self._current_directory is None or self._manifest is None:
             raise BrowserCaptureError("No recording directory is available.")
         manifest = self._manifest
         manifest["status"] = "video-only"
-        manifest["audioSource"] = "not-implemented"
+        manifest["audioSource"] = (
+            "none" if manifest.get("audioMode") == "none" else "microphone-pending"
+        )
         manifest["stoppedWallTimeNs"] = time.time_ns()
         manifest["stoppedMonotonicNs"] = time.monotonic_ns()
         manifest["counts"] = {
@@ -786,7 +843,37 @@ class BrowserRecorder:
             result = subprocess_run_ffmpeg(concat, final_video)
             manifest["videoAssembly"] = result
         os.chmod(final_video, 0o600)
-        self._assemble_audio(audio_segments, manifest)
+        if audio_failure is not None:
+            if manifest.get("audioMode") != "microphone":
+                raise BrowserCaptureError(
+                    "Audio failure cannot be recorded for a video-only flow."
+                )
+            partial_audio = []
+            for item in audio_segments:
+                if not isinstance(item, dict) or not isinstance(item.get("file"), str):
+                    raise BrowserCaptureError("Audio segment metadata is invalid.")
+                self._resolve_audio_segment(item["file"])
+                partial_audio.append(
+                    {
+                        "file": item["file"],
+                        "firstSampleMonotonicNs": _safe_timestamp(
+                            item.get("firstSampleMonotonicNs")
+                        ),
+                        "stoppedMonotonicNs": _safe_timestamp(
+                            item.get("stoppedMonotonicNs")
+                        ),
+                        "sampleRate": _safe_number(item.get("sampleRate")),
+                        "channels": _safe_int(item.get("channels")),
+                        "frames": _safe_int(item.get("frames")),
+                    }
+                )
+            manifest["status"] = "incomplete"
+            manifest["audioSource"] = "microphone-partial"
+            manifest["audioFailure"] = audio_failure
+            manifest["error"] = audio_failure
+            manifest["audioSegments"] = partial_audio
+        else:
+            self._assemble_audio(audio_segments, manifest)
         manifest["segments"] = [
             {key: value for key, value in segment.items() if key != "path"}
             for segment in segments
@@ -798,10 +885,18 @@ class BrowserRecorder:
         finalize_hashes(self._current_directory, manifest)
 
     def _assemble_audio(self, audio_segments: list[dict], manifest: dict) -> None:
-        if not audio_segments:
+        if manifest.get("audioMode") == "none":
+            if audio_segments:
+                raise BrowserCaptureError(
+                    "Audio segments were supplied for a video-only recording."
+                )
             manifest["status"] = "video-only"
-            manifest["audioSource"] = "not-implemented"
+            manifest["audioSource"] = "none"
             return
+        if not audio_segments:
+            raise BrowserCaptureError(
+                "Microphone audio is missing from an audio-enabled recording."
+            )
         lines = []
         for item in audio_segments:
             name = item.get("file")
@@ -838,6 +933,10 @@ class BrowserRecorder:
         manifest["audioSegments"] = audio_segments
         manifest["audioDurationSeconds"] = probe["durationSeconds"]
         manifest["synchronization"] = self._synchronization(audio_segments)
+        if manifest["synchronization"]["withinTarget"] is not True:
+            raise BrowserCaptureError(
+                "Audio/video segment alignment exceeds 100 milliseconds."
+            )
 
     def _resolve_audio_segment(self, name: str) -> Path:
         if Path(name).name != name or not re.fullmatch(r"audio-\d{3,}\.wav", name):
@@ -900,6 +999,11 @@ class BrowserRecorder:
                 if self._manifest is not None and self._current_directory is not None:
                     self._manifest["status"] = "incomplete"
                     self._manifest["error"] = message
+                    if (
+                        self._manifest.get("audioMode") == "microphone"
+                        and self._manifest.get("audioSource") == "microphone-pending"
+                    ):
+                        self._manifest["audioSource"] = "missing"
                     self._manifest["captureGaps"] = self._capture_gaps
                     write_json(self._current_directory / "manifest.json", self._manifest)
                 self._condition.notify_all()

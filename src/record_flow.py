@@ -81,10 +81,17 @@ class RecorderService:
             result = self.recorder.status()
             state = result["state"]
             audio_source = result.get("audioSource")
+            audio_mode = result.get("audioMode")
             if self._microphone_active:
                 audio_status = "capturing"
+            elif audio_mode == "none" and state in {
+                "prepared", "recording", "pausing", "paused", "stopping", "complete"
+            }:
+                audio_status = "video-only"
             elif audio_source == "microphone":
                 audio_status = "saved" if state == "complete" else "partial"
+            elif audio_source in {"microphone-partial", "missing"}:
+                audio_status = "partial"
             elif state in {"recording", "pausing", "paused", "stopping"}:
                 audio_status = "off"
             elif state == "complete":
@@ -172,7 +179,24 @@ class RecorderService:
                 flow = request.get("flow") or self._queued_flow
                 if not isinstance(flow, str) or not flow:
                     raise RecorderServiceError("Enter a name for this recording.")
-                result = self.recorder.prepare(flow)
+                audio_mode = request.get("audioMode", "none")
+                audio_selection = request.get("audioSelection", "none")
+                audio_uid = request.get("audioDeviceUID")
+                audio_name = request.get("audioDeviceName")
+                audio_device = None
+                if audio_uid is not None or audio_name is not None:
+                    if not isinstance(audio_uid, str) or not isinstance(audio_name, str):
+                        raise RecorderServiceError("Resolved audio input metadata is invalid.")
+                    audio_device = {"uid": audio_uid, "name": audio_name}
+                try:
+                    result = self.recorder.prepare(
+                        flow,
+                        audio_mode=audio_mode,
+                        audio_selection=audio_selection,
+                        audio_device=audio_device,
+                    )
+                except (ValueError, BrowserCaptureError) as error:
+                    raise RecorderServiceError(str(error)) from error
                 self._queued_flow = None
                 self._write_status()
                 return result
@@ -191,7 +215,9 @@ class RecorderService:
                 self._write_status()
                 return result
             if command == "resume":
-                self._microphone_active = True
+                self._microphone_active = (
+                    self.recorder.status().get("audioMode") == "microphone"
+                )
                 result = self.recorder.resume()
                 self._write_status()
                 return result
@@ -202,6 +228,18 @@ class RecorderService:
                 if not isinstance(audio_segments, list):
                     raise RecorderServiceError("Audio segment report is invalid.")
                 result = self.recorder.stop(audio_segments)
+                self._write_status()
+                return result
+            if command == "audio-failed":
+                self._microphone_active = False
+                self._microphone_level = 0.0
+                audio_segments = request.get("audioSegments", [])
+                if not isinstance(audio_segments, list):
+                    raise RecorderServiceError("Audio segment report is invalid.")
+                result = self.recorder.stop(
+                    audio_segments,
+                    audio_failure="selected audio input stopped producing samples",
+                )
                 self._write_status()
                 return result
             if command == "recover":

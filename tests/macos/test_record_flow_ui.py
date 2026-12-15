@@ -429,7 +429,16 @@ def launch_app(
     command = ["/usr/bin/open"]
     if new_instance:
         command.append("-n")
-    command.extend(["-a", str(APP), "--args", "--socket", str(socket_path), *extra_arguments])
+    command.extend([
+        "-a",
+        str(APP),
+        "--args",
+        "--socket",
+        str(socket_path),
+        "--test-isolated-audio-preferences",
+        "--test-enable-audio-failure-injection",
+        *extra_arguments,
+    ])
     invoke(command, timeout=12)
 
 
@@ -539,6 +548,7 @@ def check_event_privacy(directory: Path) -> dict:
 def wait_for_recording(
     socket_path: Path,
     *,
+    audio_mode: str = "microphone",
     minimum_frames: int = 24,
     timeout: float = 30,
 ) -> dict:
@@ -547,11 +557,18 @@ def wait_for_recording(
     def observe():
         nonlocal last_status
         last_status = service_request(socket_path, {"command": "status"})
+        audio_ready = (
+            last_status.get("audio") == "capturing"
+            and last_status.get("microphoneActive") is True
+        ) if audio_mode == "microphone" else (
+            last_status.get("audio") == "video-only"
+            and last_status.get("audioMode") == "none"
+            and last_status.get("microphoneActive") is False
+        )
         if (
             last_status.get("state") == "recording"
             and last_status.get("videoFrames", 0) >= minimum_frames
-            and last_status.get("audio") == "capturing"
-            and last_status.get("microphoneActive") is True
+            and audio_ready
         ):
             return last_status
         return False
@@ -573,6 +590,7 @@ def start_recording_from_dock(
     label: str,
     *,
     menu_title: str = "New Recording",
+    audio_mode: str = "microphone",
     minimum_frames: int = 24,
     timeout: float = 30,
 ) -> dict:
@@ -634,6 +652,7 @@ def start_recording_from_dock(
     try:
         return wait_for_recording(
             socket_path,
+            audio_mode=audio_mode,
             minimum_frames=minimum_frames,
             timeout=timeout,
         )
@@ -663,6 +682,23 @@ def wait_for_save(socket_path: Path, timeout: float = 35) -> dict:
         timeout=timeout,
     )
     require(saved.get("videoFrames", 0) > 0, "The completed recording contains no video frames.")
+    return saved
+
+
+def wait_for_video_only_save(socket_path: Path, timeout: float = 35) -> dict:
+    saved = wait_status(
+        socket_path,
+        lambda status: (
+            status.get("state") == "complete"
+            and status.get("audioMode") == "none"
+            and status.get("audioSource") == "none"
+            and status.get("audio") == "video-only"
+            and status.get("microphoneActive") is False
+        ),
+        "a complete video-only recording",
+        timeout=timeout,
+    )
+    require(saved.get("videoFrames", 0) > 0, "The video-only recording contains no video frames.")
     return saved
 
 
@@ -974,6 +1010,10 @@ def run_test() -> dict:
     service_root = run_dir / "fixture"
     completed = False
     try:
+        invoke(
+            ["/usr/bin/defaults", "delete", "com.automaticumbrella.recordflow.ui-test"],
+            check=False,
+        )
         fixture, socket_path, metadata_path, service_root = launch_fixture(run_dir)
         initial = wait_until(
             "the disposable Selenium fixture service",
@@ -1023,6 +1063,60 @@ def run_test() -> dict:
 
         dock_capture = ui("capture-dock", str(screenshots / "dock-idle.png"))
         menu_capture = ui("capture-menu", str(screenshots / "dock-menu-idle.png"))
+        audio_input_row = next(
+            (row for row in menu_capture.get("rows", []) if row.get("title") == "Audio Input"),
+            None,
+        )
+        require(isinstance(audio_input_row, dict), "The Dock menu has no Audio Input submenu.")
+        audio_options = audio_input_row.get("submenu", [])
+        audio_titles = {item.get("title") for item in audio_options}
+        require(
+            {"None — video only", "System Default"}.issubset(audio_titles),
+            f"The Audio Input submenu is incomplete: {sorted(str(item) for item in audio_titles)}",
+        )
+        named_devices = [
+            item for item in audio_options
+            if item.get("title") not in {"None — video only", "System Default"}
+        ]
+        require(named_devices, "macOS reported no named microphone input devices.")
+        selected_default = [
+            item.get("title") for item in audio_options if item.get("selected") is True
+        ]
+        require(
+            selected_default == ["System Default"],
+            f"The initial audio preference is not System Default: {selected_default}",
+        )
+        builtin_input_names: set[str] = set()
+        audio_inventory = invoke(
+            ["/usr/sbin/system_profiler", "SPAudioDataType", "-json"],
+            timeout=25,
+            check=False,
+        )
+        if audio_inventory.returncode == 0:
+            try:
+                inventory = json.loads(audio_inventory.stdout)
+                sections = inventory.get("SPAudioDataType", [])
+                builtin_input_names = {
+                    item["_name"]
+                    for section in sections if isinstance(section, dict)
+                    for item in section.get("_items", []) if isinstance(item, dict)
+                    and item.get("coreaudio_device_transport") == "coreaudio_device_type_builtin"
+                    and item.get("coreaudio_device_input", 0) > 0
+                    and isinstance(item.get("_name"), str)
+                }
+            except (TypeError, ValueError, json.JSONDecodeError):
+                builtin_input_names = set()
+        builtin_rows = [
+            item for item in named_devices
+            if any(
+                item.get("title") == name
+                or str(item.get("title", "")).startswith(name + " — ")
+                for name in builtin_input_names
+            )
+        ]
+        named_device = builtin_rows[0] if builtin_rows else named_devices[0]
+        named_device_title = str(named_device["title"])
+        named_device_is_builtin = bool(builtin_rows)
         assert_menu_rows(
             menu_capture.get("rows", []),
             enabled={
@@ -1094,6 +1188,269 @@ def run_test() -> dict:
         )
         pid = int(running["processIDs"][0])
 
+        ui("select-audio-input", "None — video only")
+        ui("click-dock", "Quit")
+        wait_until(
+            "the idle controller to quit before checking saved audio preference",
+            lambda: ui("running-apps").get("count") == 0,
+            timeout=15,
+        )
+        launch_app(socket_path)
+        video_only_pid = wait_for_single_app()
+        app_pids.append(video_only_pid)
+        pid = video_only_pid
+        wait_status(
+            socket_path,
+            lambda status: status.get("service") == "ready"
+            and status.get("controllerConnected") is True,
+            "the restarted controller to reconnect before video-only capture",
+            timeout=15,
+        )
+        persisted_menu = ui(
+            "capture-menu",
+            str(screenshots / "dock-menu-persisted-video-only-selection.png"),
+        )
+        persisted_audio = next(
+            row for row in persisted_menu["rows"] if row.get("title") == "Audio Input"
+        )
+        require(
+            [
+                item["title"] for item in persisted_audio.get("submenu", [])
+                if item.get("selected") is True
+            ] == ["None — video only"],
+            "The selected video-only preference did not survive app relaunch.",
+        )
+        video_only_started = start_recording_from_dock(
+            socket_path,
+            screenshots,
+            "video-only",
+            audio_mode="none",
+        )
+        video_only_directory = Path(video_only_started["outputDirectory"])
+        require(
+            video_only_started.get("audioMode") == "none"
+            and video_only_started.get("audio") == "video-only"
+            and video_only_started.get("microphoneActive") is False,
+            "Video-only Start activated the microphone or reported the wrong mode.",
+        )
+        active_audio_menu = ui(
+            "capture-menu",
+            str(screenshots / "dock-menu-video-only-recording.png"),
+        )
+        active_audio_row = next(
+            row for row in active_audio_menu["rows"] if row.get("title") == "Audio Input"
+        )
+        require(
+            active_audio_row.get("enabled") is False
+            and all(not item.get("enabled") for item in active_audio_row.get("submenu", [])),
+            "The audio-input selection remained enabled during capture.",
+        )
+        ui("click-dock", "Pause")
+        video_only_paused = wait_status(
+            socket_path,
+            lambda status: status.get("state") == "paused"
+            and status.get("audioMode") == "none"
+            and status.get("audio") == "video-only"
+            and status.get("microphoneActive") is False,
+            "video-only capture to pause without opening microphone input",
+        )
+        paused_audio_menu = ui(
+            "capture-menu",
+            str(screenshots / "dock-menu-video-only-paused.png"),
+        )
+        paused_audio_row = next(
+            row for row in paused_audio_menu["rows"] if row.get("title") == "Audio Input"
+        )
+        require(
+            paused_audio_row.get("enabled") is False
+            and all(not item.get("enabled") for item in paused_audio_row.get("submenu", [])),
+            "The audio-input selection remained enabled while paused.",
+        )
+        require(
+            service_request(socket_path, {"command": "status"}).get("videoFrames")
+            == video_only_paused.get("videoFrames"),
+            "Video frames continued while the video-only flow was paused.",
+        )
+        ui("click-dock", "Resume")
+        video_only_resumed = wait_status(
+            socket_path,
+            lambda status: status.get("state") == "recording"
+            and status.get("audioMode") == "none"
+            and status.get("audio") == "video-only"
+            and status.get("microphoneActive") is False,
+            "video-only capture to resume without microphone input",
+        )
+        service_request(socket_path, {"command": "test-click", "id": "next"})
+        wait_until(
+            "video-only frames after Resume",
+            lambda: (
+                status.get("videoFrames", 0) >= video_only_resumed.get("videoFrames", 0) + 12
+                if (status := service_request(socket_path, {"command": "status"}))
+                else False
+            ),
+            timeout=12,
+        )
+        ui("click-stop")
+        video_only_saved = wait_for_video_only_save(socket_path)
+        video_only_report = verify_recording(video_only_directory)
+        video_only_manifest = json.loads(
+            (video_only_directory / "manifest.json").read_text()
+        )
+        require(
+            video_only_report.get("audioMode") == "none"
+            and video_only_report.get("audioSource") == "none"
+            and video_only_manifest.get("audioSelection") == "none"
+            and video_only_manifest.get("audioDevice") is None
+            and len(video_only_manifest.get("pauses", [])) == 1,
+            "The video-only output metadata or Pause/Resume evidence is incomplete.",
+        )
+        require(
+            not (video_only_directory / "commentary.wav").exists()
+            and not list((video_only_directory / "segments").glob("audio-*.wav")),
+            "Video-only capture created audio files.",
+        )
+        video_only_privacy = check_event_privacy(video_only_directory)
+        ui("select-audio-input", "System Default")
+
+        if os.environ.get("RECORD_FLOW_VIDEO_ONLY_ONLY") == "1":
+            ui("click-dock", "Close Browser Session")
+            wait_until(
+                "the video-only fixture session to close",
+                lambda: fixture.poll() is not None,
+                timeout=20,
+            )
+            require(ui("running-apps").get("count") == 0, "The video-only controller remained open.")
+            profile = service_root / "chrome-profile"
+            require(
+                remove_stopped_fixture_profile(profile, run_dir),
+                "The video-only fixture profile was not cleaned up.",
+            )
+            completed = True
+            summary = {
+                "result": "video-only-pass",
+                "microphoneCapture": "not-run",
+                "audioInputSelection": "none",
+                "videoOnlyRecording": {
+                    **video_only_report,
+                    **video_only_privacy,
+                    "outputDirectory": str(video_only_directory),
+                    "microphoneActiveAtStop": video_only_saved.get("microphoneActive") is False,
+                    "noAudioFiles": (
+                        not (video_only_directory / "commentary.wav").exists()
+                        and not list((video_only_directory / "segments").glob("audio-*.wav"))
+                    ),
+                },
+                "screenshots": sorted(
+                    str(path.relative_to(run_dir)) for path in screenshots.glob("*.png")
+                ),
+                "evidenceDirectory": str(run_dir),
+            }
+            summary_path = run_dir / "summary.json"
+            summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+            os.chmod(summary_path, 0o600)
+            print(json.dumps(summary, indent=2, sort_keys=True))
+            return summary
+
+        ui("click-dock", "Quit")
+        wait_until(
+            "the video-only controller to quit before checking a missing remembered input",
+            lambda: ui("running-apps").get("count") == 0,
+            timeout=15,
+        )
+        launch_app(
+            socket_path,
+            extra_arguments=("--test-force-missing-audio-device",),
+        )
+        missing_device_pid = wait_for_single_app()
+        app_pids.append(missing_device_pid)
+        wait_status(
+            socket_path,
+            lambda status: status.get("service") == "ready"
+            and status.get("controllerConnected") is True,
+            "the missing-device test controller to reconnect",
+            timeout=15,
+        )
+        missing_menu = ui(
+            "capture-menu",
+            str(screenshots / "dock-menu-missing-audio-device.png"),
+        )
+        missing_audio_row = next(
+            row for row in missing_menu["rows"] if row.get("title") == "Audio Input"
+        )
+        require(
+            any(
+                item.get("title") == "Fixture Missing Input (Unavailable)"
+                and item.get("selected") is True
+                and item.get("enabled") is False
+                for item in missing_audio_row.get("submenu", [])
+            ),
+            "A remembered missing input was not visibly marked unavailable.",
+        )
+        before_missing_start = service_request(socket_path, {"command": "status"})
+        ui("click-dock", "New Recording")
+        wait_until(
+            "the Dock menu to explain the unavailable selected input",
+            lambda: any(
+                "selected audio input is unavailable" in row.get("title", "").lower()
+                for row in ui("dock-menu").get("dockRows", [])
+            ),
+            timeout=10,
+        )
+        after_missing_start = service_request(socket_path, {"command": "status"})
+        require(
+            after_missing_start.get("prepareCount") == before_missing_start.get("prepareCount")
+            and after_missing_start.get("activateCount") == before_missing_start.get("activateCount")
+            and after_missing_start.get("state") == before_missing_start.get("state")
+            and after_missing_start.get("microphoneActive") is False,
+            "Starting with a missing named input silently prepared or activated another device.",
+        )
+        ui("select-audio-input", "System Default")
+        restored_audio_menu = ui(
+            "capture-menu",
+            str(screenshots / "dock-menu-system-default-restored.png"),
+        )
+        restored_audio_row = next(
+            row for row in restored_audio_menu["rows"] if row.get("title") == "Audio Input"
+        )
+        require(
+            [
+                item.get("title") for item in restored_audio_row.get("submenu", [])
+                if item.get("selected") is True
+            ] == ["System Default"],
+            "The missing-device state could not be safely changed back to System Default.",
+        )
+        ui("click-dock", "Quit")
+        wait_until(
+            "the missing-device controller to quit before real microphone capture",
+            lambda: ui("running-apps").get("count") == 0,
+            timeout=15,
+        )
+        launch_app(socket_path)
+        restored_pid = wait_for_single_app()
+        app_pids.append(restored_pid)
+        wait_status(
+            socket_path,
+            lambda status: status.get("service") == "ready"
+            and status.get("controllerConnected") is True,
+            "the normal controller to reconnect after the missing-device check",
+            timeout=15,
+        )
+        clean_audio_menu = ui(
+            "capture-menu",
+            str(screenshots / "dock-menu-system-default-persisted.png"),
+        )
+        clean_audio_row = next(
+            row for row in clean_audio_menu["rows"] if row.get("title") == "Audio Input"
+        )
+        require(
+            [
+                item.get("title") for item in clean_audio_row.get("submenu", [])
+                if item.get("selected") is True
+            ] == ["System Default"],
+            "System Default did not persist after the missing-device recovery relaunch.",
+        )
+        pid = restored_pid
+
         # Each UI action is issued once; the fixture state is observed before proceeding.
         watchdog = start_watchdog(run_dir, socket_path, pid)
         first_started = start_recording_from_dock(
@@ -1109,8 +1466,8 @@ def run_test() -> dict:
             "The Dock-started recording did not receive an automatic name.",
         )
         require(
-            first_started.get("prepareCount") == 2
-            and first_started.get("activateCount") == 1,
+            first_started.get("prepareCount") == 3
+            and first_started.get("activateCount") == 2,
             "The first real capture did not issue exactly one start after denial testing.",
         )
         require(
@@ -1138,7 +1495,7 @@ def run_test() -> dict:
             and status.get("microphoneActive") is False,
             "Dock-menu Pause to stop browser and microphone capture",
         )
-        require(paused.get("pauseCount") == 1, "Pause issued more than one service operation.")
+        require(paused.get("pauseCount") == 2, "Pause issued more than one service operation.")
         pause_frames = paused.get("videoFrames", 0)
         private_action = service_request(socket_path, {"command": "test-click", "id": "secret"})
         require(
@@ -1174,13 +1531,21 @@ def run_test() -> dict:
         require(pause_capture.get("width", 0) > 0, "The paused stop control has no visible bounds.")
 
         ui("click-dock", "Resume")
-        resumed = wait_status(
-            socket_path,
-            lambda status: status.get("state") == "recording"
-            and status.get("microphoneActive") is True,
-            "Dock-menu Resume to restart video and microphone capture",
-        )
-        require(resumed.get("resumeCount") == 1, "Resume issued more than one service operation.")
+        try:
+            resumed = wait_status(
+                socket_path,
+                lambda status: status.get("state") == "recording"
+                and status.get("microphoneActive") is True,
+                "Dock-menu Resume to restart video and microphone capture",
+            )
+        except TestFailure as error:
+            menu = ui(
+                "capture-menu",
+                str(screenshots / "dock-menu-resume-failure.png"),
+            )
+            titles = [row.get("title", "") for row in menu.get("rows", [])]
+            raise TestFailure(f"{error}; visible Dock menu after Resume: {titles}") from error
+        require(resumed.get("resumeCount") == 2, "Resume issued more than one service operation.")
         require(
             resumed.get("liveWebdriverSessionId")
             == fixture_metadata["webdriverSessionId"],
@@ -1223,7 +1588,7 @@ def run_test() -> dict:
                 str(screenshots / "menu-bar-stop-saving.png"),
             )
         first_saved = wait_for_save(socket_path)
-        require(first_saved.get("stopCount") == 1, "The first Stop was duplicated.")
+        require(first_saved.get("stopCount") == 2, "The first Stop was duplicated.")
         require(first_saved.get("audio") == "saved", "The first save did not release microphone capture.")
         require(ui("stop-button").get("visible") is False, "The temporary stop item survived a successful save.")
         require(
@@ -1231,6 +1596,14 @@ def run_test() -> dict:
             "A microphone-off menu-bar item remained after the first save.",
         )
         first_report = verify_recording(first_directory)
+        first_manifest = json.loads((first_directory / "manifest.json").read_text())
+        require(
+            first_manifest.get("audioMode") == "microphone"
+            and first_manifest.get("audioSelection") == "system-default"
+            and isinstance(first_manifest.get("audioDevice", {}).get("uid"), str)
+            and isinstance(first_manifest.get("audioDevice", {}).get("name"), str),
+            "System Default was not resolved to one concrete microphone for the first flow.",
+        )
         privacy_report = check_event_privacy(first_directory)
         require(
             first_report.get("captureGaps") == 0,
@@ -1271,8 +1644,8 @@ def run_test() -> dict:
             "second",
         )
         require(
-            second_started.get("prepareCount") == 3
-            and second_started.get("activateCount") == 2,
+            second_started.get("prepareCount") == 4
+            and second_started.get("activateCount") == 3,
             "The second Dock start issued an unexpected number of service operations.",
         )
         second_directory = Path(second_started["outputDirectory"])
@@ -1317,8 +1690,8 @@ def run_test() -> dict:
             "The duplicate launch replaced the browser session.",
         )
         require(
-            second_during_duplicate.get("prepareCount") == 3
-            and second_during_duplicate.get("activateCount") == 2,
+            second_during_duplicate.get("prepareCount") == 4
+            and second_during_duplicate.get("activateCount") == 3,
             "Repeated launches triggered a duplicate recording start.",
         )
         require(
@@ -1336,7 +1709,7 @@ def run_test() -> dict:
         )
         ui("click-stop")
         second_saved = wait_for_save(socket_path)
-        require(second_saved.get("stopCount") == 2, "The second Stop was duplicated.")
+        require(second_saved.get("stopCount") == 3, "The second Stop was duplicated.")
         second_report = verify_recording(second_directory)
         require(second_directory != first_directory, "The second output directory is not unique.")
         require(
@@ -1358,14 +1731,30 @@ def run_test() -> dict:
         )
 
         explicit_flow_name = "Record Flow UI Explicit Name"
+        ui("select-audio-input", named_device_title)
+        changed_menu = ui(
+            "capture-menu",
+            str(screenshots / "dock-menu-named-audio-input.png"),
+        )
+        changed_audio = next(
+            row for row in changed_menu["rows"] if row.get("title") == "Audio Input"
+        )
+        require(
+            [
+                item["title"] for item in changed_audio.get("submenu", [])
+                if item.get("selected") is True
+            ] == [named_device_title],
+            "The named audio input did not become the selected Dock-menu option.",
+        )
         service_request(
             socket_path,
             {"command": "set-flow", "flow": explicit_flow_name},
         )
         explicit_menu_title = f"New Recording — {explicit_flow_name}"
-        wait_until(
-            "the Dock menu to display the explicitly queued recording name",
-            lambda: (
+
+        def explicit_menu_ready():
+            ui("dismiss-dock-menu")
+            return (
                 explicit_menu_title
                 if any(
                     row.get("title") == explicit_menu_title
@@ -1375,7 +1764,11 @@ def run_test() -> dict:
                     ).get("rows", [])
                 )
                 else False
-            ),
+            )
+
+        wait_until(
+            "the Dock menu to display the explicitly queued recording name",
+            explicit_menu_ready,
             timeout=10,
         )
         explicit_started = start_recording_from_dock(
@@ -1389,8 +1782,8 @@ def run_test() -> dict:
             "Dock Start did not apply the explicitly requested recording name.",
         )
         require(
-            explicit_started.get("prepareCount") == 4
-            and explicit_started.get("activateCount") == 3,
+            explicit_started.get("prepareCount") == 5
+            and explicit_started.get("activateCount") == 4,
             "The explicit-name Dock start issued an unexpected number of operations.",
         )
         explicit_directory = Path(explicit_started["outputDirectory"])
@@ -1401,10 +1794,25 @@ def run_test() -> dict:
         ui("click-stop")
         explicit_saved = wait_for_save(socket_path)
         require(
-            explicit_saved.get("stopCount") == 3,
+            explicit_saved.get("stopCount") == 4,
             "The explicitly named recording's Stop was duplicated.",
         )
         explicit_report = verify_recording(explicit_directory)
+        explicit_manifest = json.loads((explicit_directory / "manifest.json").read_text())
+        resolved_device_name = explicit_manifest.get("audioDevice", {}).get("name")
+        selected_device_label = named_device_title
+        require(
+            explicit_manifest.get("audioMode") == "microphone"
+            and explicit_manifest.get("audioSelection") == "device"
+            and isinstance(resolved_device_name, str)
+            and (
+                resolved_device_name == selected_device_label
+                or selected_device_label.startswith(resolved_device_name + " — ")
+            )
+            and isinstance(explicit_manifest.get("audioDevice", {}).get("uid"), str)
+            and bool(explicit_manifest.get("audioDevice", {}).get("uid")),
+            "The named-device recording does not identify its resolved audio input.",
+        )
         require(
             explicit_report.get("flowName") == explicit_flow_name,
             "The explicitly named recording manifest contains a different name.",
@@ -1416,7 +1824,43 @@ def run_test() -> dict:
             "The explicitly named recording did not reuse the live browser window.",
         )
 
-        # Deliberately crash the fourth controller to exercise native restart recovery.
+        audio_loss_started = start_recording_from_dock(
+            socket_path,
+            screenshots,
+            "audio-input-loss",
+        )
+        audio_loss_directory = Path(audio_loss_started["outputDirectory"])
+        service_request(
+            socket_path,
+            {"command": "test-simulate-audio-input-loss"},
+        )
+        audio_loss_status = wait_status(
+            socket_path,
+            lambda status: status.get("state") == "recovered"
+            and status.get("audioSource") == "microphone-partial"
+            and status.get("microphoneActive") is False,
+            "the recorder to preserve partial output after audio-input loss",
+            timeout=20,
+        )
+        audio_loss_manifest = json.loads(
+            (audio_loss_directory / "manifest.json").read_text()
+        )
+        require(
+            audio_loss_manifest.get("status") == "incomplete"
+            and "stopped producing samples" in audio_loss_manifest.get("audioFailure", "")
+            and (audio_loss_directory / "browser.mp4").is_file(),
+            "Audio-input loss was not preserved as an honest partial recording.",
+        )
+        require(
+            ui("stop-button").get("visible") is False
+            and any(
+                "Partial" in row.get("title", "")
+                for row in ui("dock-menu").get("dockRows", [])
+            ),
+            "The Dock menu did not report audio-input loss as partial.",
+        )
+
+        # Deliberately crash the seventh recording start to exercise restart recovery.
         controller_interrupted = start_recording_from_dock(
             socket_path,
             screenshots,
@@ -1424,8 +1868,8 @@ def run_test() -> dict:
             minimum_frames=24,
         )
         require(
-            controller_interrupted.get("prepareCount") == 5
-            and controller_interrupted.get("activateCount") == 4,
+            controller_interrupted.get("prepareCount") == 7
+            and controller_interrupted.get("activateCount") == 6,
             "The interrupted Dock start issued an unexpected number of service operations.",
         )
         controller_partial_directory = Path(controller_interrupted["outputDirectory"])
@@ -1461,7 +1905,7 @@ def run_test() -> dict:
         controller_partial_report = validate_partial_recording(controller_partial_directory)
         require(
             recovered.get("recoverCount") == 1
-            and recovered.get("stopCount") == 3,
+            and recovered.get("stopCount") == 5,
             "Controller-loss recovery duplicated a Stop or recovery operation.",
         )
         require(
@@ -1701,6 +2145,21 @@ def run_test() -> dict:
             "preflight": preflight,
             "screenshots": sorted(str(path.relative_to(run_dir)) for path in screenshots.glob("*.png")),
             "permissionDenial": denial_report,
+            "videoOnlyRecording": {
+                **video_only_report,
+                **video_only_privacy,
+                "outputDirectory": str(video_only_directory),
+                "microphoneActiveAtStop": video_only_saved.get("microphoneActive") is False,
+                "noAudioFiles": (
+                    not (video_only_directory / "commentary.wav").exists()
+                    and not list((video_only_directory / "segments").glob("audio-*.wav"))
+                ),
+            },
+            "missingInputHandling": {
+                "unavailableStateVisible": True,
+                "startPreparedOrActivated": False,
+                "selectionRestored": "System Default",
+            },
             "firstRecording": {
                 **first_report,
                 **privacy_report,
@@ -1722,6 +2181,17 @@ def run_test() -> dict:
                 **explicit_report,
                 "requestedName": explicit_flow_name,
                 "outputDirectory": str(explicit_directory),
+                "selectedInput": {
+                    "menuTitle": named_device_title,
+                    "resolvedName": resolved_device_name,
+                    "uid": explicit_manifest.get("audioDevice", {}).get("uid"),
+                    "builtInHardware": named_device_is_builtin,
+                    "sampleFrames": (
+                        explicit_manifest.get("audioSegments", [{}])[0].get("frames", 0)
+                        if explicit_manifest.get("audioSegments")
+                        else 0
+                    ),
+                },
                 "browserSessionReused": (
                     explicit_saved.get("liveWebdriverSessionId")
                     == fixture_metadata["webdriverSessionId"]
@@ -1764,6 +2234,12 @@ def run_test() -> dict:
                 browser_lost.get("microphoneActive") is False
                 and browser_lost.get("microphoneLevel") == 0
             ),
+            "audioInputLoss": {
+                "state": audio_loss_status.get("state"),
+                "audioSource": audio_loss_status.get("audioSource"),
+                "manifestStatus": audio_loss_manifest.get("status"),
+                "failure": audio_loss_manifest.get("audioFailure"),
+            },
             "finder": finder_state,
             "finderScreenshot": finder_screenshot,
             "appSwitcher": switcher,
@@ -1793,6 +2269,10 @@ def run_test() -> dict:
                 except (OSError, TestFailure):
                     pass
         stop_owned_process(watchdog)
+        invoke(
+            ["/usr/bin/defaults", "delete", "com.automaticumbrella.recordflow.ui-test"],
+            check=False,
+        )
         if fixture is not None:
             log_file = getattr(fixture, "_record_flow_log_file", None)
             if log_file is not None:

@@ -84,6 +84,8 @@ LOCK_XML=$(/usr/bin/python3 -c \
 swiftc -parse-as-library -O \
   -framework AppKit \
   -framework AVFoundation \
+  -framework AudioToolbox \
+  -framework CoreAudio \
   "$ROOT/native/RecordFlow/main.swift" \
   -o "$CONTENTS/MacOS/RecordFlow"
 cat > "$CONTENTS/Info.plist" <<'PLIST'
@@ -104,7 +106,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
   <key>RecordFlowSocketPath</key><string>SOCKET_PLACEHOLDER</string>
   <key>RecordFlowControllerLockPath</key><string>LOCK_PLACEHOLDER</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Record Flow records your narration while you demonstrate a browser flow. Recording starts only when you press Start.</string>
+  <string>Record Flow captures audio only when you select a microphone. None — video only does not activate microphone input.</string>
 </dict>
 </plist>
 PLIST
